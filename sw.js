@@ -1,4 +1,4 @@
-const CACHE_NAME = 'soliter-v2';
+const CACHE_NAME = 'soliter-v3';
 
 const ASSETS = [
   './',

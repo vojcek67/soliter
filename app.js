@@ -117,6 +117,8 @@
   let prefetchHandle = null;
   let prefetchBusy = false;
   let activeDrag = null;
+  let hintCycleIdx = 0;
+  let hintTimer = null;
   let reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   let layoutMetrics = { cardW: 48, cardH: 67, stepDown: 11, stepUp: 21 };
 
@@ -128,8 +130,10 @@
     score: document.getElementById('stat-score'),
     time: document.getElementById('stat-time'),
     moves: document.getElementById('stat-moves'),
+    btnHint: document.getElementById('btn-hint'),
     btnUndo: document.getElementById('btn-undo'),
     btnMenu: document.getElementById('btn-menu'),
+    hintToast: document.getElementById('hint-toast'),
     btnAutofinish: document.getElementById('btn-autofinish'),
     stock: document.getElementById('stock-slot'),
     waste: document.getElementById('waste-slot'),
@@ -151,6 +155,7 @@
     dragLayer: document.getElementById('drag-layer'),
     menuModal: document.getElementById('menu-modal'),
     btnMenuClose: document.getElementById('btn-menu-close'),
+    btnResumeGame: document.getElementById('btn-resume-game'),
     seedBadge: document.getElementById('seed-badge'),
     btnNewGame: document.getElementById('btn-new-game'),
     btnDailyGame: document.getElementById('btn-daily-game'),
@@ -434,6 +439,7 @@
     el.score.textContent = String(state.score);
     el.time.textContent = formatTime(state.elapsedSec);
     el.moves.textContent = String(state.moves);
+    el.btnHint.disabled = autoFinishing || state.won;
     el.btnUndo.disabled = undoStack.length === 0 || autoFinishing || state.won;
   }
 
@@ -603,6 +609,7 @@
 
     const todayKey = DE.getLocalDateStr() + ':' + d;
     el.dailyDoneBadge.hidden = !store.dailyDone[todayKey];
+    el.btnResumeGame.hidden = !(state && state.moves > 0 && !state.won);
   }
 
   // -------------------------------------------------------------------------
@@ -719,6 +726,7 @@
     if (state.won || autoFinishing || isModalOpen()) return;
     if (state.stock.length === 0 && state.waste.length === 0) return;
 
+    clearHint(true);
     ensureGameStarted();
     pushUndoSnapshot();
 
@@ -774,6 +782,7 @@
       return false;
     }
 
+    clearHint(true);
     ensureGameStarted();
     pushUndoSnapshot();
 
@@ -872,8 +881,243 @@
     return null;
   }
 
+  // -------------------------------------------------------------------------
+  // Smart Hint Engine (ranked, non-oscillating, cycles on repeat taps)
+  // -------------------------------------------------------------------------
+  function clearHint(resetCycle) {
+    if (hintTimer) {
+      clearTimeout(hintTimer);
+      hintTimer = null;
+    }
+    const prevSources = el.app.querySelectorAll('.hint-source');
+    for (let i = 0; i < prevSources.length; i++) prevSources[i].classList.remove('hint-source');
+    const prevTargets = el.app.querySelectorAll('.hint-target');
+    for (let i = 0; i < prevTargets.length; i++) prevTargets[i].classList.remove('hint-target');
+    el.hintToast.hidden = true;
+    if (resetCycle) hintCycleIdx = 0;
+  }
+
+  function cardLabel(card) {
+    return RANK_LABELS[card.rank] + ' ' + SUIT_SYMBOLS[card.suit];
+  }
+
+  function isSafeFoundationMove(card) {
+    if (card.rank <= 2) return true;
+    const oppColor = card.color ^ 1;
+    let minOpp = 13;
+    let foundOppCount = 0;
+    for (let f = 0; f < 4; f++) {
+      const pile = state.foundations[f];
+      if (!pile.length) continue;
+      if (pile[0].color === oppColor) {
+        foundOppCount++;
+        const topRank = pile[pile.length - 1].rank;
+        if (topRank < minOpp) minOpp = topRank;
+      }
+    }
+    // Both opposite-color suits must be started on foundations before safe rank > 2
+    if (foundOppCount < 2) minOpp = 0;
+    return card.rank <= minOpp + 1;
+  }
+
+  function showHintToast(text) {
+    el.hintToast.textContent = text;
+    el.hintToast.classList.toggle('above-autofinish', !el.btnAutofinish.hidden);
+    el.hintToast.hidden = false;
+  }
+
+  function findSmartHints() {
+    const hints = [];
+
+    // Helper: check if any King sits above face-down cards or is on waste top
+    let hasKingWaiting = state.waste.length > 0 && state.waste[state.waste.length - 1].rank === 13;
+    if (!hasKingWaiting) {
+      for (let c = 0; c < 7; c++) {
+        const col = state.tableau[c];
+        for (let i = 1; i < col.length; i++) {
+          if (col[i].faceUp && col[i].rank === 13 && !col[i - 1].faceUp) {
+            hasKingWaiting = true;
+            break;
+          }
+        }
+        if (hasKingWaiting) break;
+      }
+    }
+
+    // Helper: get DOM target element for a tableau column
+    function tableauTargetEl(colIdx) {
+      const col = state.tableau[colIdx];
+      if (col.length === 0) {
+        return el.tableaus[colIdx].querySelector('.tableau-empty-base') || el.tableaus[colIdx];
+      }
+      const lastCard = col[col.length - 1];
+      return el.tableaus[colIdx].querySelector('[data-card-id="' + lastCard.id + '"]') || el.tableaus[colIdx];
+    }
+
+    // 1. Safe & non-safe Foundation moves from Tableau
+    for (let c = 0; c < 7; c++) {
+      const col = state.tableau[c];
+      if (!col.length) continue;
+      const top = col[col.length - 1];
+      const fIdx = findLegalFoundation(top);
+      if (fIdx === -1) continue;
+      const srcEl = el.tableaus[c].querySelector('[data-card-id="' + top.id + '"]');
+      if (!srcEl) continue;
+      const uncoversDown = col.length >= 2 && !col[col.length - 2].faceUp;
+      const prio = isSafeFoundationMove(top)
+        ? (100 + (uncoversDown ? 15 : 0))
+        : 52;
+      hints.push({
+        prio,
+        sourceEls: [srcEl],
+        targetEl: el.foundations[fIdx],
+        text: cardLabel(top) + ' → Domáca kôpka'
+      });
+    }
+
+    // Foundation moves from Waste
+    if (state.waste.length) {
+      const wTop = state.waste[state.waste.length - 1];
+      const fIdx = findLegalFoundation(wTop);
+      if (fIdx !== -1) {
+        const srcEl = el.waste.querySelector('[data-card-id="' + wTop.id + '"]');
+        if (srcEl) {
+          hints.push({
+            prio: isSafeFoundationMove(wTop) ? 96 : 50,
+            sourceEls: [srcEl],
+            targetEl: el.foundations[fIdx],
+            text: cardLabel(wTop) + ' → Domáca kôpka'
+          });
+        }
+      }
+    }
+
+    // 2, 3, 4. Tableau -> Tableau moves
+    for (let c = 0; c < 7; c++) {
+      const col = state.tableau[c];
+      if (!col.length) continue;
+      let firstFaceUpIdx = -1;
+      for (let i = 0; i < col.length; i++) {
+        if (col[i].faceUp) { firstFaceUpIdx = i; break; }
+      }
+      if (firstFaceUpIdx === -1) continue;
+
+      const colCardNodes = el.tableaus[c].querySelectorAll('.card');
+
+      for (let startIdx = firstFaceUpIdx; startIdx < col.length; startIdx++) {
+        const lead = col[startIdx];
+        const isFirstUp = startIdx === firstFaceUpIdx;
+        const uncoversDown = isFirstUp && firstFaceUpIdx > 0;
+        const freesCol = isFirstUp && firstFaceUpIdx === 0;
+        const unlocksFoundation = !isFirstUp && findLegalFoundation(col[startIdx - 1]) !== -1;
+
+        if (!uncoversDown && !freesCol && !unlocksFoundation) continue;
+
+        let usedEmpty = false;
+        for (let dst = 0; dst < 7; dst++) {
+          if (dst === c) continue;
+          if (!canPlaceOnTableau(lead, dst)) continue;
+          const dstEmpty = state.tableau[dst].length === 0;
+          if (dstEmpty) {
+            if (freesCol && lead.rank === 13) continue; // anti-useless King bounce
+            if (usedEmpty) continue;
+            usedEmpty = true;
+          }
+
+          const srcEls = [];
+          for (let k = startIdx; k < colCardNodes.length; k++) srcEls.push(colCardNodes[k]);
+          if (!srcEls.length) continue;
+
+          let prio;
+          if (uncoversDown) prio = 88 + firstFaceUpIdx;
+          else if (unlocksFoundation) prio = 74;
+          else prio = hasKingWaiting ? 78 : 56;
+
+          const dstText = dstEmpty
+            ? 'Prázdny stĺpec'
+            : cardLabel(state.tableau[dst][state.tableau[dst].length - 1]);
+
+          hints.push({
+            prio,
+            sourceEls: srcEls,
+            targetEl: tableauTargetEl(dst),
+            text: cardLabel(lead) + ' → ' + dstText
+          });
+        }
+      }
+    }
+
+    // 5. Waste -> Tableau
+    if (state.waste.length) {
+      const wTop = state.waste[state.waste.length - 1];
+      const srcEl = el.waste.querySelector('[data-card-id="' + wTop.id + '"]');
+      if (srcEl) {
+        let usedEmpty = false;
+        for (let dst = 0; dst < 7; dst++) {
+          if (!canPlaceOnTableau(wTop, dst)) continue;
+          const dstEmpty = state.tableau[dst].length === 0;
+          if (dstEmpty) {
+            if (usedEmpty) continue;
+            usedEmpty = true;
+          }
+          const dstText = dstEmpty
+            ? 'Prázdny stĺpec'
+            : cardLabel(state.tableau[dst][state.tableau[dst].length - 1]);
+          hints.push({
+            prio: dstEmpty ? 62 : 66,
+            sourceEls: [srcEl],
+            targetEl: tableauTargetEl(dst),
+            text: cardLabel(wTop) + ' → ' + dstText
+          });
+        }
+      }
+    }
+
+    hints.sort(function (a, b) { return b.prio - a.prio; });
+    return hints;
+  }
+
+  function hasPlayableCycleCard() {
+    const pool = state.stock.concat(state.waste);
+    for (let i = 0; i < pool.length; i++) {
+      const card = pool[i];
+      if (findLegalFoundation(card) !== -1) return true;
+      for (let c = 0; c < 7; c++) {
+        if (canPlaceOnTableau(card, c)) return true;
+      }
+    }
+    return false;
+  }
+
+  function handleHint() {
+    if (!state || state.won || autoFinishing || isModalOpen()) return;
+    clearHint(false);
+
+    const hints = findSmartHints();
+    if (hints.length > 0) {
+      const h = hints[hintCycleIdx % hints.length];
+      hintCycleIdx++;
+      for (let i = 0; i < h.sourceEls.length; i++) {
+        h.sourceEls[i].classList.add('hint-source');
+      }
+      if (h.targetEl) h.targetEl.classList.add('hint-target');
+      showHintToast(h.text);
+    } else if (state.stock.length + state.waste.length > 0 && hasPlayableCycleCard()) {
+      el.stock.classList.add('hint-source');
+      showHintToast(state.stock.length > 0 ? 'Ťahaj kartu z balíčka' : 'Otoč odkladací balíček');
+    } else {
+      if (!el.btnUndo.disabled) el.btnUndo.classList.add('hint-source');
+      showHintToast('Žiadny ďalší ťah — skús Späť alebo Novú hru');
+    }
+
+    hintTimer = setTimeout(function () {
+      clearHint(false);
+    }, 2500);
+  }
+
   function handleUndo() {
     if (undoStack.length === 0 || autoFinishing || state.won) return;
+    clearHint(true);
     const prev = undoStack.pop();
     // Preserve active elapsed timer so undo never rewinds the clock backward unfairly
     const curElapsed = state.elapsedSec;
@@ -957,9 +1201,11 @@
 
   function startAutoFinish() {
     if (autoFinishing || state.won || totalFaceDownCount() > 0) return;
+    clearHint(true);
     autoFinishing = true;
     ensureGameStarted();
     el.btnAutofinish.hidden = true;
+    el.btnHint.disabled = true;
     el.btnUndo.disabled = true;
     stepAutoFinish();
   }
@@ -1075,6 +1321,7 @@
 
   function applyDeal(deal) {
     stopAutoFinish();
+    clearHint(true);
     undoStack = [];
     state = initStateFromDeal(deal);
     if (!deal.isDaily) {
@@ -1210,6 +1457,7 @@
     if (ev.button !== 0 && ev.pointerType === 'mouse') return;
     if (state.won || autoFinishing || isModalOpen()) return;
     if (activeDrag) return;
+    clearHint(true);
 
     const cardEl = ev.currentTarget;
     const srcType = cardEl.dataset.srcType;
@@ -1378,6 +1626,7 @@
   // Menu Modal & Inline Reset Confirmation
   // -------------------------------------------------------------------------
   function openMenu() {
+    clearHint(true);
     hideResetConfirm();
     updateSeedAndMenuUI();
     el.menuModal.hidden = false;
@@ -1385,6 +1634,10 @@
 
   function closeMenu() {
     hideResetConfirm();
+    if (state && !state.started && state.moves === 0 && !state.isDaily && state.difficulty !== store.difficulty) {
+      startNewRandomGame();
+      return;
+    }
     el.menuModal.hidden = true;
   }
 
@@ -1402,9 +1655,11 @@
       }
     });
 
+    el.btnHint.addEventListener('click', handleHint);
     el.btnUndo.addEventListener('click', handleUndo);
     el.btnMenu.addEventListener('click', openMenu);
     el.btnMenuClose.addEventListener('click', closeMenu);
+    el.btnResumeGame.addEventListener('click', closeMenu);
     el.btnAutofinish.addEventListener('click', startAutoFinish);
 
     el.menuModal.addEventListener('click', function (ev) {
@@ -1467,6 +1722,11 @@
           ev.preventDefault();
           handleUndo();
         }
+      } else if (!ev.ctrlKey && !ev.metaKey && !ev.altKey && ev.key.toLowerCase() === 'h') {
+        if (!isModalOpen()) {
+          ev.preventDefault();
+          handleHint();
+        }
       }
     });
   }
@@ -1525,6 +1785,8 @@
       applyDeal(initialDeal);
     }
 
+    // Always pop up Menu first on launch
+    openMenu();
     registerServiceWorker();
   }
 

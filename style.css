@@ -90,7 +90,7 @@ html, body {
 .hud-stats {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
   min-width: 0;
 }
 
@@ -120,7 +120,7 @@ html, body {
 .hud-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
 }
 
@@ -129,16 +129,17 @@ html, body {
   align-items: center;
   gap: 4px;
   height: 32px;
-  padding: 0 10px;
+  padding: 0 8px;
   border-radius: 6px;
   border: 1px solid var(--line-light);
   background: rgba(36, 15, 50, 0.34);
   color: var(--ivory);
   font-family: var(--font-sans);
-  font-size: 12px;
+  font-size: 11px;
   font-weight: 600;
   letter-spacing: 0.01em;
   cursor: pointer;
+  white-space: nowrap;
   touch-action: manipulation;
   transition: transform 140ms ease, background-color 140ms ease, border-color 140ms ease, opacity 140ms ease;
 }
@@ -491,6 +492,51 @@ html, body {
   animation: shake-x 160ms ease;
 }
 
+/* Hint highlights (keep --card-y intact so stacked cards never shift!) */
+@keyframes hint-pulse {
+  0%, 100% { transform: translate3d(0, var(--card-y, 0px), 0); }
+  50% { transform: translate3d(0, calc(var(--card-y, 0px) - 4px), 0); }
+}
+
+.hint-source {
+  border-color: var(--gold) !important;
+  box-shadow: 0 0 0 3px var(--gold), 0 6px 14px rgba(18, 6, 26, 0.38) !important;
+  animation: hint-pulse 650ms ease 2;
+}
+
+.hint-target {
+  border-color: var(--gold) !important;
+  box-shadow: 0 0 0 2px var(--berry), 0 0 0 4px var(--gold) !important;
+}
+
+.hint-toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(18px + env(safe-area-inset-bottom, 0px));
+  transform: translateX(-50%);
+  z-index: 550;
+  max-width: calc(100vw - 24px);
+  padding: 8px 14px;
+  border-radius: 6px;
+  border: 1px solid rgba(247, 211, 123, 0.55);
+  background: var(--plum-ink);
+  color: var(--ivory);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  text-align: center;
+  box-shadow: 0 6px 16px rgba(18, 6, 26, 0.38);
+  pointer-events: none;
+}
+
+.hint-toast.above-autofinish {
+  bottom: calc(70px + env(safe-area-inset-bottom, 0px));
+}
+
+.hint-toast[hidden] {
+  display: none;
+}
+
 /* -------------------------------------------------------------------------- */
 /* Auto-finish Floating Button                                                */
 /* -------------------------------------------------------------------------- */
@@ -662,6 +708,21 @@ html, body {
 
 .action-btn-outline:hover {
   background: rgba(207, 56, 109, 0.34);
+}
+
+.action-btn-resume {
+  width: 100%;
+  background: rgba(255, 253, 249, 0.10);
+  border: 1px solid rgba(247, 211, 123, 0.55);
+  color: var(--gold);
+}
+
+.action-btn-resume:hover {
+  background: rgba(255, 253, 249, 0.17);
+}
+
+.action-btn-resume[hidden] {
+  display: none;
 }
 
 .done-badge {

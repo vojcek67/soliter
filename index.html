@@ -38,6 +38,12 @@
       </div>
 
       <div class="hud-actions">
+        <button id="btn-hint" class="hud-btn" type="button" aria-label="Tip na ďalší ťah">
+          <svg class="hud-icon" viewBox="0 0 20 20" aria-hidden="true">
+            <path d="M10 2.5a5.5 5.5 0 0 0-3.3 9.9c.5.4.8 1 .8 1.6v.5h5v-.5c0-.6.3-1.2.8-1.6A5.5 5.5 0 0 0 10 2.5zm-2 14.5h4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"/>
+          </svg>
+          <span>Tip</span>
+        </button>
         <button id="btn-undo" class="hud-btn" type="button" disabled aria-label="Späť">
           <svg class="hud-icon" viewBox="0 0 20 20" aria-hidden="true">
             <path d="M8.5 4.5 3.5 9.5l5 5M4 9.5h7.5a5 5 0 0 1 0 10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"/>
@@ -75,6 +81,8 @@
       </section>
     </main>
 
+    <div id="hint-toast" class="hint-toast" role="status" aria-live="polite" hidden></div>
+
     <button id="btn-autofinish" class="autofinish-btn" type="button" hidden>
       Dokončiť
     </button>
@@ -82,8 +90,8 @@
 
   <div id="drag-layer" aria-hidden="true"></div>
 
-  <!-- Menu Overlay -->
-  <div id="menu-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="menu-title" hidden>
+  <!-- Menu Overlay (open on first paint) -->
+  <div id="menu-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="menu-title">
     <div class="modal-card">
       <div class="modal-head">
         <div>
@@ -96,6 +104,10 @@
           </svg>
         </button>
       </div>
+
+      <button id="btn-resume-game" class="action-btn action-btn-resume" type="button" hidden>
+        Pokračovať v hre
+      </button>
 
       <div class="modal-primary-actions">
         <button id="btn-new-game" class="action-btn action-btn-gold" type="button">
