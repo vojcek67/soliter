@@ -443,7 +443,7 @@
     el.btnAutofinish.hidden = !canFinish;
   }
 
-  function renderBoard(animateCardId, fromRect) {
+  function renderBoard(animateItems) {
     // Stock
     el.stock.innerHTML = '';
     if (state.stock.length > 0) {
@@ -473,6 +473,9 @@
       const card = state.waste[i];
       const isTop = i === state.waste.length - 1;
       const node = createCardElement(card, isTop ? { type: 'waste', idx: i } : null);
+      const baseZ = String(i + 1);
+      node.dataset.baseZ = baseZ;
+      node.style.zIndex = baseZ;
       if (!isTop) {
         node.style.pointerEvents = 'none';
       }
@@ -492,6 +495,8 @@
       } else {
         const top = pile[pile.length - 1];
         const node = createCardElement(top, { type: 'foundation', foundation: f, idx: pile.length - 1 });
+        node.dataset.baseZ = '1';
+        node.style.zIndex = '1';
         slot.appendChild(node);
       }
     }
@@ -513,9 +518,11 @@
         const card = colCards[i];
         const src = card.faceUp ? { type: 'tableau', col: c, idx: i } : null;
         const node = createCardElement(card, src);
+        const baseZ = String(i + 1);
         node.style.setProperty('--card-y', offsets[i] + 'px');
         node.style.transform = 'translate3d(0, ' + offsets[i] + 'px, 0)';
-        node.style.zIndex = String(i + 1);
+        node.dataset.baseZ = baseZ;
+        node.style.zIndex = baseZ;
         colEl.appendChild(node);
       }
     }
@@ -523,28 +530,51 @@
     renderHud();
     renderAutofinish();
 
-    // Optional lightweight FLIP glide for tap-to-move
-    if (!reducedMotion && animateCardId !== undefined && fromRect) {
-      const movedEl = el.board.querySelector('[data-card-id="' + animateCardId + '"]');
-      if (movedEl) {
+    // Optional lightweight FLIP glide for tap-to-move (single card or full sub-stack)
+    if (!reducedMotion && Array.isArray(animateItems) && animateItems.length > 0) {
+      const animEntries = [];
+      for (let k = 0; k < animateItems.length; k++) {
+        const item = animateItems[k];
+        if (!item || !item.rect) continue;
+        const movedEl = el.board.querySelector('[data-card-id="' + item.id + '"]');
+        if (!movedEl) continue;
         const toRect = movedEl.getBoundingClientRect();
-        const dx = fromRect.left - toRect.left;
-        const dy = fromRect.top - toRect.top;
-        const targetY = movedEl.style.getPropertyValue('--card-y') || '0px';
+        const dx = item.rect.left - toRect.left;
+        const dy = item.rect.top - toRect.top;
         if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
-          movedEl.style.zIndex = '600';
-          movedEl.style.transition = 'none';
-          movedEl.style.transform = 'translate3d(' + dx + 'px, calc(' + targetY + ' + ' + dy + 'px), 0)';
-          movedEl.getBoundingClientRect();
-          movedEl.style.transition = 'transform 160ms cubic-bezier(0.22, 1, 0.36, 1)';
-          movedEl.style.transform = 'translate3d(0, ' + targetY + ', 0)';
-          setTimeout(function () {
+          animEntries.push({
+            el: movedEl,
+            dx,
+            dy,
+            targetY: movedEl.style.getPropertyValue('--card-y') || '0px',
+            tempZ: String(600 + k)
+          });
+        }
+      }
+
+      if (animEntries.length > 0) {
+        for (let k = 0; k < animEntries.length; k++) {
+          const entry = animEntries[k];
+          entry.el.style.zIndex = entry.tempZ;
+          entry.el.style.transition = 'none';
+          entry.el.style.transform = 'translate3d(' + entry.dx + 'px, calc(' + entry.targetY + ' + ' + entry.dy + 'px), 0)';
+        }
+        // Single reflow before starting all transitions cohesively
+        animEntries[0].el.getBoundingClientRect();
+        for (let k = 0; k < animEntries.length; k++) {
+          const entry = animEntries[k];
+          entry.el.style.transition = 'transform 160ms cubic-bezier(0.22, 1, 0.36, 1)';
+          entry.el.style.transform = 'translate3d(0, ' + entry.targetY + ', 0)';
+        }
+        setTimeout(function () {
+          for (let k = 0; k < animEntries.length; k++) {
+            const movedEl = animEntries[k].el;
             if (movedEl.isConnected) {
               movedEl.style.transition = '';
-              movedEl.style.zIndex = '';
+              movedEl.style.zIndex = movedEl.dataset.baseZ || '';
             }
-          }, 180);
-        }
+          }
+        }, 185);
       }
     }
   }
@@ -710,7 +740,7 @@
     saveStore();
   }
 
-  function executeMove(source, target, animateFromRect) {
+  function executeMove(source, target, animateItems) {
     if (state.won || isModalOpen()) return false;
 
     let movingCards;
@@ -781,7 +811,7 @@
     }
 
     state.moves++;
-    renderBoard(animateFromRect ? leadCard.id : undefined, animateFromRect);
+    renderBoard(animateItems);
 
     if (totalFoundationCount() === 52) {
       handleWin();
@@ -1150,14 +1180,20 @@
         targetRect = highlightEl.getBoundingClientRect();
       } else {
         const lastCard = col[col.length - 1];
+        let firstFaceUpCard = lastCard;
+        for (let i = 0; i < col.length; i++) {
+          if (col[i].faceUp) { firstFaceUpCard = col[i]; break; }
+        }
         highlightEl = el.tableaus[c].querySelector('[data-card-id="' + lastCard.id + '"]') || el.tableaus[c];
-        targetRect = highlightEl.getBoundingClientRect();
-        // Expand target rect slightly downward to make dropping onto long stacks effortless
+        const firstFaceUpEl = el.tableaus[c].querySelector('[data-card-id="' + firstFaceUpCard.id + '"]') || highlightEl;
+        const lastRect = highlightEl.getBoundingClientRect();
+        const firstFaceUpRect = firstFaceUpEl.getBoundingClientRect();
+        // Expand target rect upward across the face-up cascade and slightly downward for effortless drops
         targetRect = {
-          left: targetRect.left - 4,
-          right: targetRect.right + 4,
-          top: targetRect.top - 10,
-          bottom: targetRect.bottom + 24
+          left: lastRect.left - 4,
+          right: lastRect.right + 4,
+          top: Math.min(firstFaceUpRect.top, lastRect.top) - 10,
+          bottom: lastRect.bottom + 28
         };
       }
       const area = rectOverlapArea(dragRect, targetRect);
@@ -1309,7 +1345,11 @@
       // Tap-to-move
       const target = findBestTapTarget(drag.source);
       if (target) {
-        executeMove(drag.source, target, drag.startRect);
+        const animateItems = drag.movingCards.map(function (c, k) {
+          const elNode = drag.sourceEls[k] || drag.sourceEls[0];
+          return { id: c.id, rect: elNode ? elNode.getBoundingClientRect() : drag.startRect };
+        });
+        executeMove(drag.source, target, animateItems);
       } else {
         shakeCardById(drag.movingCards[0].id);
       }
@@ -1439,8 +1479,21 @@
     const proto = window.location.protocol;
     if (proto !== 'https:' && proto !== 'http:') return;
 
+    const hadController = !!navigator.serviceWorker.controller;
+    let swReloaded = false;
+    navigator.serviceWorker.addEventListener('controllerchange', function () {
+      if (!hadController || swReloaded) return;
+      if (!state || (!state.started && state.moves === 0)) {
+        swReloaded = true;
+        window.location.reload();
+      }
+    });
+
     navigator.serviceWorker.register('./sw.js', { scope: './' })
-      .then(function () {
+      .then(function (reg) {
+        if (reg && typeof reg.update === 'function') {
+          reg.update().catch(function () {});
+        }
         return navigator.serviceWorker.ready;
       })
       .then(function (reg) {
