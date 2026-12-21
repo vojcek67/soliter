@@ -13,6 +13,7 @@
   --line-subtle: rgba(255, 253, 249, 0.14);
 
   /* Responsive grid metrics (updated dynamically by JS for perfect fit) */
+  --cols: 7;
   --board-pad-x: 6px;
   --col-gap: 4px;
   --card-w: 48px;
@@ -192,9 +193,14 @@ html, body {
 .top-row,
 .tableau-row {
   display: grid;
-  grid-template-columns: repeat(7, var(--card-w));
+  grid-template-columns: repeat(var(--cols), var(--card-w));
   justify-content: center;
   column-gap: var(--col-gap);
+}
+
+.top-row[hidden],
+.tableau-col[hidden] {
+  display: none;
 }
 
 .tableau-row {
@@ -241,11 +247,33 @@ html, body {
   height: 44%;
 }
 
-.foundation-slot {
+.foundation-slot,
+.spider-run-slot {
   display: flex;
   align-items: center;
   justify-content: center;
   background: rgba(36, 15, 50, 0.2);
+}
+
+.spider-run-slot.filled {
+  border-color: var(--gold);
+}
+
+.spider-run-slot.filled .card {
+  pointer-events: none;
+  cursor: default;
+}
+
+.spider-stock-edge {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  border-radius: var(--card-r);
+  border: 1px solid rgba(255, 253, 249, 0.72);
+  background: var(--plum);
+  pointer-events: none;
 }
 
 .foundation-placeholder {
@@ -340,6 +368,22 @@ html, body {
   cursor: grabbing;
 }
 
+.card-face.card-blocked {
+  background: linear-gradient(168deg, #ddd4e2 0%, #ccc0d4 100%);
+  border-color: rgba(42, 18, 56, 0.32);
+  color: rgba(42, 18, 56, 0.72);
+  cursor: default;
+}
+
+.card-face.card-blocked:active {
+  cursor: default;
+}
+
+.card-face.card-blocked .card-mini-suit,
+.card-face.card-blocked .card-center {
+  opacity: 0.76;
+}
+
 .card-red {
   color: #be2a5d;
 }
@@ -371,6 +415,21 @@ html, body {
   height: clamp(9px, calc(var(--card-w) * 0.22), 18px);
   flex-shrink: 0;
   display: block;
+}
+
+/* Extra crisp typography for 10-column Spider mode on narrow phones */
+.mode-spider .card-top {
+  padding: 2px 2px 0;
+}
+
+.mode-spider .card-rank {
+  font-size: clamp(11px, calc(var(--card-w) * 0.33), 22px);
+  letter-spacing: -0.06em;
+}
+
+.mode-spider .card-mini-suit {
+  width: clamp(9px, calc(var(--card-w) * 0.25), 18px);
+  height: clamp(9px, calc(var(--card-w) * 0.25), 18px);
 }
 
 /* Minimal Swiss centerpiece */
@@ -760,6 +819,38 @@ html, body {
 .section-hint {
   font-size: 11px;
   color: rgba(247, 211, 123, 0.85);
+}
+
+.mode-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+}
+
+.mode-btn {
+  height: 38px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--line-light);
+  background: rgba(255, 253, 249, 0.06);
+  color: var(--ivory);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  touch-action: manipulation;
+  transition: transform 140ms ease, background-color 140ms ease, border-color 140ms ease;
+}
+
+.mode-btn:hover {
+  background: rgba(255, 253, 249, 0.13);
+}
+
+.mode-btn.active {
+  background: var(--berry);
+  border-color: var(--gold);
+  color: var(--ivory);
+  font-weight: 700;
 }
 
 .difficulty-grid {

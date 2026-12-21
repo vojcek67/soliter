@@ -953,6 +953,315 @@
     return y + '-' + m + '-' + day;
   }
 
+  // ---------------------------------------------------------------------------
+  // 1-Suit Spider Solitaire Engine (104 Spades, id: 0..103, 10 columns, 5x10 deals)
+  // ---------------------------------------------------------------------------
+  function spiderRank(id) { return (id % 13) + 1; } // 1=A .. 13=K
+
+  function shuffleSpiderIds(seedStr) {
+    const rng = createPRNG(hashSeed(seedStr));
+    const deck = new Array(104);
+    for (let i = 0; i < 104; i++) deck[i] = i;
+    for (let i = 103; i > 0; i--) {
+      const j = (rng() * (i + 1)) | 0;
+      const tmp = deck[i];
+      deck[i] = deck[j];
+      deck[j] = tmp;
+    }
+    return deck;
+  }
+
+  function buildRawSpiderDeal(deckIds) {
+    const tableau = new Array(10);
+    let idx = 0;
+    for (let c = 0; c < 10; c++) {
+      const len = c < 4 ? 6 : 5;
+      const col = new Array(len);
+      for (let r = 0; r < len; r++) col[r] = deckIds[idx++];
+      tableau[c] = col;
+    }
+    const stock = deckIds.slice(idx); // 50 cards (5 deals of 10)
+    return { tableau, stock };
+  }
+
+  function analyzeSpiderLayout(raw) {
+    const tab = raw.tableau;
+    const stock = raw.stock;
+    const exposedRanks = new Int8Array(10);
+    for (let c = 0; c < 10; c++) {
+      const col = tab[c];
+      exposedRanks[c] = spiderRank(col[col.length - 1]);
+    }
+
+    let openingMobility = 0;
+    for (let i = 0; i < 10; i++) {
+      const r = exposedRanks[i];
+      if (r === 13) continue;
+      for (let j = 0; j < 10; j++) {
+        if (i !== j && exposedRanks[j] === r + 1) {
+          openingMobility++;
+          break;
+        }
+      }
+    }
+
+    let naturalPairs = 0;
+    let blockingScore = 0;
+    for (let c = 0; c < 10; c++) {
+      const col = tab[c];
+      const len = col.length;
+      for (let r = 0; r < len - 1; r++) {
+        const rk = spiderRank(col[r]);
+        const nextRk = spiderRank(col[r + 1]);
+        const depth = len - 1 - r;
+        if (rk === nextRk + 1 || rk === nextRk - 1) naturalPairs++;
+        if (rk === 13 && depth >= 3) blockingScore += 2.2;
+        if (rk >= 10 && nextRk <= 3) blockingScore += 1.6;
+        if (rk <= 3 && spiderRank(col[len - 1]) >= 10) blockingScore += 0.9;
+      }
+    }
+
+    // First stock wave (last 10 popped = indices 40..49)
+    for (let i = stock.length - 10; i < stock.length; i++) {
+      const rk = spiderRank(stock[i]);
+      if (rk <= 2) blockingScore += 1.1;
+      for (let c = 0; c < 10; c++) {
+        if (exposedRanks[c] === rk + 1) {
+          naturalPairs += 0.5;
+          break;
+        }
+      }
+    }
+
+    return {
+      openingMobility,
+      naturalPairs: +naturalPairs.toFixed(1),
+      blockingScore: +blockingScore.toFixed(1)
+    };
+  }
+
+  function runSpiderGreedyBot(raw, maxSteps) {
+    const limit = maxSteps || 200;
+    const cols = raw.tableau.map(function (c) { return c.slice(); });
+    const down = new Int8Array(10);
+    for (let c = 0; c < 10; c++) down[c] = cols[c].length - 1;
+    const stock = raw.stock.slice();
+    let completedRuns = 0;
+    let steps = 0;
+    let lastMovedSig = '';
+
+    function movableStart(c) {
+      const arr = cols[c];
+      if (!arr.length) return -1;
+      let start = arr.length - 1;
+      while (start > down[c] && spiderRank(arr[start - 1]) === spiderRank(arr[start]) + 1) {
+        start--;
+      }
+      return start;
+    }
+
+    function sweepRuns() {
+      let swept = true;
+      while (swept) {
+        swept = false;
+        for (let c = 0; c < 10; c++) {
+          const arr = cols[c];
+          if (arr.length - down[c] < 13) continue;
+          let ok = true;
+          for (let k = 0; k < 13; k++) {
+            if (spiderRank(arr[arr.length - 13 + k]) !== 13 - k) {
+              ok = false;
+              break;
+            }
+          }
+          if (ok) {
+            arr.splice(arr.length - 13);
+            completedRuns++;
+            if (arr.length > 0 && down[c] >= arr.length) down[c] = arr.length - 1;
+            swept = true;
+          }
+        }
+      }
+    }
+
+    while (steps < limit && completedRuns < 8) {
+      let bestMove = null;
+      let bestScore = -1;
+
+      for (let src = 0; src < 10; src++) {
+        const arr = cols[src];
+        if (!arr.length) continue;
+        const start = movableStart(src);
+        const leadRank = spiderRank(arr[start]);
+        const srcRunLen = arr.length - start;
+        const uncoversDown = start === down[src] && down[src] > 0;
+        const freesCol = start === 0;
+        const breaksMismatch = start > down[src]; // always true if not at down[src]
+
+        for (let dst = 0; dst < 10; dst++) {
+          if (dst === src) continue;
+          const dArr = cols[dst];
+          let score = -1;
+          if (dArr.length === 0) {
+            if (freesCol) continue;
+            if (uncoversDown) score = 20 + down[src];
+            else if (breaksMismatch) score = 14;
+          } else {
+            const topRank = spiderRank(dArr[dArr.length - 1]);
+            if (topRank !== leadRank + 1) continue;
+            const dStart = movableStart(dst);
+            const dstRunLen = dArr.length - dStart;
+            const sig = src + ':' + start + ':' + dst;
+            if (sig === lastMovedSig) continue;
+
+            if (uncoversDown) score = 60 + dstRunLen * 2 + down[src];
+            else if (breaksMismatch) score = 50 + dstRunLen * 2;
+            else if (freesCol) score = 45 + dstRunLen * 2;
+            else if (dstRunLen + srcRunLen >= 13) score = 100;
+            else continue;
+          }
+          if (score > bestScore) {
+            bestScore = score;
+            bestMove = { src, start, dst };
+          }
+        }
+      }
+
+      if (bestMove) {
+        const tail = cols[bestMove.src].splice(bestMove.start);
+        Array.prototype.push.apply(cols[bestMove.dst], tail);
+        if (cols[bestMove.src].length > 0 && down[bestMove.src] >= cols[bestMove.src].length) {
+          down[bestMove.src] = cols[bestMove.src].length - 1;
+        }
+        lastMovedSig = bestMove.dst + ':' + (cols[bestMove.dst].length - tail.length) + ':' + bestMove.src;
+        sweepRuns();
+        steps++;
+        continue;
+      }
+
+      // Deal 10 cards from stock across all 10 columns
+      if (stock.length >= 10) {
+        for (let c = 0; c < 10; c++) cols[c].push(stock.pop());
+        lastMovedSig = '';
+        sweepRuns();
+        steps++;
+        continue;
+      }
+      break;
+    }
+
+    let faceDownLeft = 0;
+    for (let c = 0; c < 10; c++) faceDownLeft += down[c];
+    return { completedRuns, faceDownLeft, steps };
+  }
+
+  function scoreSpiderCandidate(difficulty, metrics, greedy) {
+    let penalty = 0;
+    let exact = false;
+
+    if (difficulty === 'easy') {
+      if (metrics.openingMobility < 4) penalty += (4 - metrics.openingMobility) * 18;
+      if (metrics.blockingScore > 16) penalty += (metrics.blockingScore - 16) * 2.2;
+      if (greedy.completedRuns < 4) penalty += (4 - greedy.completedRuns) * 24;
+      exact = metrics.openingMobility >= 4 && metrics.blockingScore <= 16 && greedy.completedRuns >= 4;
+    } else if (difficulty === 'medium') {
+      if (metrics.openingMobility < 2) penalty += (2 - metrics.openingMobility) * 18;
+      else if (metrics.openingMobility > 4) penalty += (metrics.openingMobility - 4) * 14;
+      if (metrics.blockingScore < 12) penalty += (12 - metrics.blockingScore) * 1.8;
+      else if (metrics.blockingScore > 24) penalty += (metrics.blockingScore - 24) * 1.8;
+      if (greedy.completedRuns < 2) penalty += (2 - greedy.completedRuns) * 20;
+      exact = metrics.openingMobility >= 2 && metrics.openingMobility <= 4 &&
+        metrics.blockingScore >= 12 && metrics.blockingScore <= 24 && greedy.completedRuns >= 2;
+    } else if (difficulty === 'hard') {
+      if (metrics.openingMobility < 1) penalty += 16;
+      else if (metrics.openingMobility > 2) penalty += (metrics.openingMobility - 2) * 24;
+      if (metrics.blockingScore < 18) penalty += (18 - metrics.blockingScore) * 2.0;
+      if (greedy.completedRuns > 2) penalty += (greedy.completedRuns - 2) * 24;
+      exact = metrics.openingMobility >= 1 && metrics.openingMobility <= 2 &&
+        metrics.blockingScore >= 18 && greedy.completedRuns <= 2;
+    } else {
+      // expert
+      if (metrics.openingMobility > 1) penalty += (metrics.openingMobility - 1) * 28;
+      else if (metrics.openingMobility === 1) penalty += 10;
+      if (metrics.blockingScore < 22) penalty += (22 - metrics.blockingScore) * 2.2;
+      if (greedy.completedRuns > 1) penalty += (greedy.completedRuns - 1) * 32;
+      exact = metrics.openingMobility === 0 && metrics.blockingScore >= 22 && greedy.completedRuns <= 1;
+    }
+
+    return { penalty, exact };
+  }
+
+  function convertSpiderCards(raw) {
+    const tableau = raw.tableau.map(function (col) {
+      return col.map(function (id, r) {
+        return { id, suit: 0, rank: spiderRank(id), color: 0, faceUp: r === col.length - 1 };
+      });
+    });
+    const stock = raw.stock.map(function (id) {
+      return { id, suit: 0, rank: spiderRank(id), color: 0, faceUp: false };
+    });
+    return { tableau, stock };
+  }
+
+  function generateSpiderDeal(baseSeed, difficulty, opts) {
+    const diff = DIFFICULTIES.indexOf(difficulty) !== -1 ? difficulty : 'medium';
+    const isDaily = !!(opts && opts.isDaily);
+    const maxCandidates = (opts && opts.maxCandidates) || 140;
+    const maxMs = isDaily ? Infinity : ((opts && opts.maxMs) || 180);
+
+    const nowFn = (typeof performance !== 'undefined' && performance.now)
+      ? function () { return performance.now(); }
+      : function () { return Date.now(); };
+    const startTime = nowFn();
+
+    let best = null;
+    for (let attempt = 0; attempt < maxCandidates; attempt++) {
+      if (!isDaily && attempt > 10 && (nowFn() - startTime) >= maxMs) break;
+      const deck = shuffleSpiderIds(baseSeed + ':sp#' + attempt);
+      const raw = buildRawSpiderDeal(deck);
+      const metrics = analyzeSpiderLayout(raw);
+      const greedy = runSpiderGreedyBot(raw, 200);
+      const scored = scoreSpiderCandidate(diff, metrics, greedy);
+      if (!best || scored.penalty < best.penalty) {
+        best = { attempt, raw, metrics, greedy, penalty: scored.penalty, exact: scored.exact };
+      }
+      if (scored.exact) break;
+    }
+
+    const cards = convertSpiderCards(best.raw);
+    return {
+      mode: 'spider',
+      seedId: baseSeed,
+      difficulty: diff,
+      isDaily,
+      attempt: best.attempt,
+      exact: best.exact,
+      genMs: +(nowFn() - startTime).toFixed(2),
+      metrics: best.metrics,
+      greedy: best.greedy,
+      tableau: cards.tableau,
+      stock: cards.stock
+    };
+  }
+
+  function generateRandomSpiderDeal(difficulty, recentSeeds) {
+    const used = new Set(Array.isArray(recentSeeds) ? recentSeeds : []);
+    let id = '';
+    for (let i = 0; i < 12; i++) {
+      id = randomHexId(6);
+      if (!used.has(id)) break;
+    }
+    return generateSpiderDeal(id, difficulty, { isDaily: false });
+  }
+
+  function generateDailySpiderDeal(dateStr, difficulty) {
+    const diff = DIFFICULTIES.indexOf(difficulty) !== -1 ? difficulty : 'medium';
+    const seedKey = dateStr + ':spider:' + diff;
+    const deal = generateSpiderDeal(seedKey, diff, { isDaily: true, maxCandidates: 140 });
+    deal.dateStr = dateStr;
+    return deal;
+  }
+
   return {
     DIFFICULTIES,
     hashSeed,
@@ -963,6 +1272,11 @@
     generateDeal,
     generateRandomDeal,
     generateDailyDeal,
+    analyzeSpiderLayout,
+    runSpiderGreedyBot,
+    generateSpiderDeal,
+    generateRandomSpiderDeal,
+    generateDailySpiderDeal,
     getLocalDateStr
   };
 });

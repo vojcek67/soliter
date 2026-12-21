@@ -60,7 +60,7 @@
     </header>
 
     <main id="board" aria-label="Hracia plocha">
-      <section class="top-row" aria-label="Balíček a domáce kôpky">
+      <section id="top-row-klondike" class="top-row" aria-label="Balíček a domáce kôpky">
         <div id="stock-slot" class="slot stock-slot" role="button" tabindex="0" aria-label="Ťahať kartu z balíčka"></div>
         <div id="waste-slot" class="slot waste-slot" aria-label="Odkladací balíček"></div>
         <div class="spacer-slot" aria-hidden="true"></div>
@@ -68,6 +68,19 @@
         <div id="foundation-1" class="slot foundation-slot" data-foundation="1" aria-label="Domáca kôpka 2"></div>
         <div id="foundation-2" class="slot foundation-slot" data-foundation="2" aria-label="Domáca kôpka 3"></div>
         <div id="foundation-3" class="slot foundation-slot" data-foundation="3" aria-label="Domáca kôpka 4"></div>
+      </section>
+
+      <section id="top-row-spider" class="top-row spider-top-row" aria-label="Dokončené postupky a balíček" hidden>
+        <div id="spider-run-0" class="slot spider-run-slot" aria-label="Dokončená postupka 1"></div>
+        <div id="spider-run-1" class="slot spider-run-slot" aria-label="Dokončená postupka 2"></div>
+        <div id="spider-run-2" class="slot spider-run-slot" aria-label="Dokončená postupka 3"></div>
+        <div id="spider-run-3" class="slot spider-run-slot" aria-label="Dokončená postupka 4"></div>
+        <div id="spider-run-4" class="slot spider-run-slot" aria-label="Dokončená postupka 5"></div>
+        <div id="spider-run-5" class="slot spider-run-slot" aria-label="Dokončená postupka 6"></div>
+        <div id="spider-run-6" class="slot spider-run-slot" aria-label="Dokončená postupka 7"></div>
+        <div id="spider-run-7" class="slot spider-run-slot" aria-label="Dokončená postupka 8"></div>
+        <div class="spacer-slot" aria-hidden="true"></div>
+        <div id="spider-stock-slot" class="slot stock-slot spider-stock-slot" role="button" tabindex="0" aria-label="Rozdať 10 nových kariet"></div>
       </section>
 
       <section class="tableau-row" aria-label="Hracie stĺpce">
@@ -78,6 +91,9 @@
         <div id="tableau-4" class="tableau-col" data-col="4"></div>
         <div id="tableau-5" class="tableau-col" data-col="5"></div>
         <div id="tableau-6" class="tableau-col" data-col="6"></div>
+        <div id="tableau-7" class="tableau-col" data-col="7" hidden></div>
+        <div id="tableau-8" class="tableau-col" data-col="8" hidden></div>
+        <div id="tableau-9" class="tableau-col" data-col="9" hidden></div>
       </section>
     </main>
 
@@ -121,8 +137,19 @@
 
       <div class="modal-section">
         <div class="section-head">
+          <span class="section-label">Režim hry</span>
+          <span id="mode-hint-label" class="section-hint">7 stĺpcov · 4 farby</span>
+        </div>
+        <div id="mode-group" class="mode-grid" role="group" aria-label="Výber režimu hry">
+          <button class="mode-btn active" type="button" data-mode="klondike">Klasický</button>
+          <button class="mode-btn" type="button" data-mode="spider">Pavúk (1 farba)</button>
+        </div>
+      </div>
+
+      <div class="modal-section">
+        <div class="section-head">
           <span class="section-label">Náročnosť</span>
-          <span class="section-hint">Rozloženie kariet · ťahanie po 1</span>
+          <span id="diff-hint-label" class="section-hint">Rozloženie kariet · ťahanie po 1</span>
         </div>
         <div id="difficulty-group" class="difficulty-grid" role="group" aria-label="Výber náročnosti">
           <button class="diff-btn" type="button" data-diff="easy">Ľahká</button>

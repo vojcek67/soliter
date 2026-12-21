@@ -47,14 +47,48 @@
     return rec;
   }
 
+  const MODE_META = {
+    klondike: {
+      label: 'Klasický',
+      hint: '7 stĺpcov · 4 farby',
+      diffHint: 'Rozloženie kariet · ťahanie po 1'
+    },
+    spider: {
+      label: 'Pavúk (1 farba)',
+      hint: '10 stĺpcov · všetky ♠',
+      diffHint: 'Rozloženie kariet · na všetkých 10 stĺpcov'
+    }
+  };
+
   function defaultStore() {
     return {
+      mode: 'klondike',
       difficulty: 'medium',
       records: defaultRecords(),
-      dailyDone: {},      // key: "YYYY-MM-DD:diff" -> { score, time, moves }
-      recentSeeds: [],    // rolling last 100 random deal IDs
-      currentGame: null   // saved unfinished game snapshot
+      spiderRecords: defaultRecords(),
+      dailyDone: {},         // key: "YYYY-MM-DD:diff" or "YYYY-MM-DD:spider:diff"
+      recentSeeds: [],       // rolling last 100 Klondike random deal IDs
+      recentSpiderSeeds: [], // rolling last 100 Spider random deal IDs
+      currentGame: null      // saved unfinished game snapshot
     };
+  }
+
+  function normalizeRecords(src) {
+    const out = defaultRecords();
+    if (src && typeof src === 'object') {
+      DE.DIFFICULTIES.forEach(function (d) {
+        const r = src[d];
+        if (r && typeof r === 'object') {
+          out[d] = {
+            bestScore: typeof r.bestScore === 'number' ? r.bestScore : null,
+            bestTime: typeof r.bestTime === 'number' ? r.bestTime : null,
+            fewestMoves: typeof r.fewestMoves === 'number' ? r.fewestMoves : null,
+            wins: typeof r.wins === 'number' ? r.wins : 0
+          };
+        }
+      });
+    }
+    return out;
   }
 
   function loadStore() {
@@ -63,27 +97,22 @@
       if (!raw) return defaultStore();
       const parsed = JSON.parse(raw);
       const base = defaultStore();
+      if (parsed.mode === 'klondike' || parsed.mode === 'spider') {
+        base.mode = parsed.mode;
+      }
       if (DE.DIFFICULTIES.indexOf(parsed.difficulty) !== -1) {
         base.difficulty = parsed.difficulty;
       }
-      if (parsed.records && typeof parsed.records === 'object') {
-        DE.DIFFICULTIES.forEach(function (d) {
-          const r = parsed.records[d];
-          if (r && typeof r === 'object') {
-            base.records[d] = {
-              bestScore: typeof r.bestScore === 'number' ? r.bestScore : null,
-              bestTime: typeof r.bestTime === 'number' ? r.bestTime : null,
-              fewestMoves: typeof r.fewestMoves === 'number' ? r.fewestMoves : null,
-              wins: typeof r.wins === 'number' ? r.wins : 0
-            };
-          }
-        });
-      }
+      base.records = normalizeRecords(parsed.records);
+      base.spiderRecords = normalizeRecords(parsed.spiderRecords);
       if (parsed.dailyDone && typeof parsed.dailyDone === 'object') {
         base.dailyDone = parsed.dailyDone;
       }
       if (Array.isArray(parsed.recentSeeds)) {
         base.recentSeeds = parsed.recentSeeds.slice(-MAX_HISTORY_SEEDS);
+      }
+      if (Array.isArray(parsed.recentSpiderSeeds)) {
+        base.recentSpiderSeeds = parsed.recentSpiderSeeds.slice(-MAX_HISTORY_SEEDS);
       }
       if (parsed.currentGame && typeof parsed.currentGame === 'object') {
         base.currentGame = parsed.currentGame;
@@ -113,7 +142,7 @@
   let timerHandle = null;
   let autoFinishHandle = null;
   let autoFinishing = false;
-  let prefetchBuffer = null; // { difficulty, deal }
+  let prefetchBuffer = null; // { mode, difficulty, deal }
   let prefetchHandle = null;
   let prefetchBusy = false;
   let activeDrag = null;
@@ -127,6 +156,8 @@
     app: document.getElementById('app'),
     hud: document.getElementById('hud'),
     board: document.getElementById('board'),
+    topRowKlondike: document.getElementById('top-row-klondike'),
+    topRowSpider: document.getElementById('top-row-spider'),
     score: document.getElementById('stat-score'),
     time: document.getElementById('stat-time'),
     moves: document.getElementById('stat-moves'),
@@ -137,21 +168,19 @@
     btnAutofinish: document.getElementById('btn-autofinish'),
     stock: document.getElementById('stock-slot'),
     waste: document.getElementById('waste-slot'),
+    spiderStock: document.getElementById('spider-stock-slot'),
+    spiderRuns: [0, 1, 2, 3, 4, 5, 6, 7].map(function (i) {
+      return document.getElementById('spider-run-' + i);
+    }),
     foundations: [
       document.getElementById('foundation-0'),
       document.getElementById('foundation-1'),
       document.getElementById('foundation-2'),
       document.getElementById('foundation-3')
     ],
-    tableaus: [
-      document.getElementById('tableau-0'),
-      document.getElementById('tableau-1'),
-      document.getElementById('tableau-2'),
-      document.getElementById('tableau-3'),
-      document.getElementById('tableau-4'),
-      document.getElementById('tableau-5'),
-      document.getElementById('tableau-6')
-    ],
+    tableaus: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(function (i) {
+      return document.getElementById('tableau-' + i);
+    }),
     dragLayer: document.getElementById('drag-layer'),
     menuModal: document.getElementById('menu-modal'),
     btnMenuClose: document.getElementById('btn-menu-close'),
@@ -160,6 +189,9 @@
     btnNewGame: document.getElementById('btn-new-game'),
     btnDailyGame: document.getElementById('btn-daily-game'),
     dailyDoneBadge: document.getElementById('daily-done-badge'),
+    modeHintLabel: document.getElementById('mode-hint-label'),
+    modeButtons: Array.prototype.slice.call(document.querySelectorAll('.mode-btn')),
+    diffHintLabel: document.getElementById('diff-hint-label'),
     diffButtons: Array.prototype.slice.call(document.querySelectorAll('.diff-btn')),
     recordsDiffLabel: document.getElementById('records-diff-label'),
     recScore: document.getElementById('rec-score'),
@@ -214,8 +246,42 @@
     return { id: c.id, suit: c.suit, rank: c.rank, color: c.color, faceUp: !!c.faceUp };
   }
 
+  function isSpiderMode() {
+    return state ? state.mode === 'spider' : store.mode === 'spider';
+  }
+
+  function activeRecords(mode) {
+    return mode === 'spider' ? store.spiderRecords : store.records;
+  }
+
+  function activeRecentSeeds(mode) {
+    return mode === 'spider' ? store.recentSpiderSeeds : store.recentSeeds;
+  }
+
+  function dailyRecordKey(dateStr, mode, diff) {
+    return mode === 'spider' ? (dateStr + ':spider:' + diff) : (dateStr + ':' + diff);
+  }
+
   function cloneState(s) {
+    if (s.mode === 'spider') {
+      return {
+        mode: 'spider',
+        seedId: s.seedId,
+        difficulty: s.difficulty,
+        isDaily: s.isDaily,
+        dateStr: s.dateStr || null,
+        tableau: s.tableau.map(function (col) { return col.map(cloneCard); }),
+        stock: s.stock.map(cloneCard),
+        completedRuns: s.completedRuns || 0,
+        score: s.score,
+        moves: s.moves,
+        elapsedSec: s.elapsedSec,
+        started: s.started,
+        won: s.won
+      };
+    }
     return {
+      mode: 'klondike',
       seedId: s.seedId,
       difficulty: s.difficulty,
       isDaily: s.isDaily,
@@ -238,9 +304,22 @@
   }
 
   function isValidGameSnapshot(snap) {
-    if (!snap || !Array.isArray(snap.tableau) || snap.tableau.length !== 7) return false;
+    if (!snap || !Array.isArray(snap.tableau) || !Array.isArray(snap.stock)) return false;
+    if (snap.mode === 'spider') {
+      if (snap.tableau.length !== 10) return false;
+      const runs = typeof snap.completedRuns === 'number' ? snap.completedRuns : 0;
+      if (runs < 0 || runs > 8) return false;
+      let total = snap.stock.length + runs * 13;
+      for (let c = 0; c < 10; c++) {
+        if (!Array.isArray(snap.tableau[c])) return false;
+        total += snap.tableau[c].length;
+      }
+      return total === 104;
+    }
+    // Classic Klondike (backwards-compatible with older snapshots lacking mode)
+    if (snap.tableau.length !== 7) return false;
     if (!Array.isArray(snap.foundations) || snap.foundations.length !== 4) return false;
-    if (!Array.isArray(snap.stock) || !Array.isArray(snap.waste)) return false;
+    if (!Array.isArray(snap.waste)) return false;
     let total = snap.stock.length + snap.waste.length;
     for (let c = 0; c < 7; c++) {
       if (!Array.isArray(snap.tableau[c])) return false;
@@ -254,7 +333,25 @@
   }
 
   function initStateFromDeal(deal) {
+    if (deal.mode === 'spider') {
+      return {
+        mode: 'spider',
+        seedId: deal.seedId,
+        difficulty: deal.difficulty,
+        isDaily: !!deal.isDaily,
+        dateStr: deal.dateStr || null,
+        tableau: deal.tableau.map(function (col) { return col.map(cloneCard); }),
+        stock: deal.stock.map(cloneCard),
+        completedRuns: 0,
+        score: 500,
+        moves: 0,
+        elapsedSec: 0,
+        started: false,
+        won: false
+      };
+    }
     return {
+      mode: 'klondike',
       seedId: deal.seedId,
       difficulty: deal.difficulty,
       isDaily: !!deal.isDaily,
@@ -280,13 +377,14 @@
   }
 
   function totalFoundationCount() {
+    if (state.mode === 'spider') return (state.completedRuns || 0) * 13;
     return state.foundations[0].length + state.foundations[1].length +
       state.foundations[2].length + state.foundations[3].length;
   }
 
   function totalFaceDownCount() {
     let n = 0;
-    for (let c = 0; c < 7; c++) {
+    for (let c = 0; c < state.tableau.length; c++) {
       const col = state.tableau[c];
       for (let i = 0; i < col.length; i++) {
         if (!col[i].faceUp) n++;
@@ -295,22 +393,46 @@
     return n;
   }
 
+  function totalSpiderTableauCards() {
+    let n = 0;
+    for (let c = 0; c < state.tableau.length; c++) n += state.tableau[c].length;
+    return n;
+  }
+
+  function getSpiderMovableStart(colCards) {
+    if (!colCards || colCards.length === 0) return -1;
+    let start = colCards.length - 1;
+    if (!colCards[start].faceUp) return -1;
+    while (start > 0 && colCards[start - 1].faceUp && colCards[start - 1].rank === colCards[start].rank + 1) {
+      start--;
+    }
+    return start;
+  }
+
   // -------------------------------------------------------------------------
-  // Responsive card sizing (fits 7 columns cleanly from 360px phones to PC)
+  // Responsive card sizing (fits 7 or 10 columns cleanly from 360px phones to PC)
   // -------------------------------------------------------------------------
   function updateLayoutMetrics() {
     const appRect = el.app.getBoundingClientRect();
     const vw = appRect.width || window.innerWidth;
     const vh = appRect.height || window.innerHeight;
+    const isSpider = isSpiderMode();
+    const cols = isSpider ? 10 : 7;
 
-    const colGap = vw >= 720 ? 10 : (vw >= 480 ? 7 : 4);
-    const padX = vw >= 720 ? 16 : (vw >= 480 ? 10 : 6);
+    el.app.classList.toggle('mode-spider', isSpider);
+
+    const colGap = isSpider
+      ? (vw >= 720 ? 8 : (vw >= 480 ? 4 : 2))
+      : (vw >= 720 ? 10 : (vw >= 480 ? 7 : 4));
+    const padX = isSpider
+      ? (vw >= 720 ? 14 : (vw >= 480 ? 8 : 4))
+      : (vw >= 720 ? 16 : (vw >= 480 ? 10 : 6));
     const hudH = vw >= 520 ? 52 : 46;
     const rowGap = Math.max(8, Math.min(14, Math.round(vh * 0.015)));
 
     const maxBoardW = Math.min(vw, 960);
-    const availW = maxBoardW - padX * 2 - colGap * 6;
-    const maxWFromWidth = Math.floor(availW / 7);
+    const availW = maxBoardW - padX * 2 - colGap * (cols - 1);
+    const maxWFromWidth = Math.floor(availW / cols);
 
     // Reserve HUD + board padding + row gap + breathing room for stacked tableau cards
     const availH = vh - hudH - 20 - rowGap;
@@ -318,15 +440,22 @@
     const maxWFromHeight = Math.floor(maxHFromHeight / 1.4);
 
     // On portrait phones width dominates; on short landscape windows height dominates
-    const cardW = Math.max(38, Math.min(104, maxWFromWidth, vw > vh * 1.15 ? maxWFromHeight : maxWFromWidth));
+    const minW = isSpider ? 31 : 38;
+    const maxW = isSpider ? 84 : 104;
+    const cardW = Math.max(minW, Math.min(maxW, maxWFromWidth, vw > vh * 1.15 ? maxWFromHeight : maxWFromWidth));
     const cardH = Math.round(cardW * 1.4);
-    const cardR = Math.max(5, Math.min(10, Math.round(cardW * 0.115)));
-    const stepDown = Math.max(8, Math.min(15, Math.round(cardH * 0.16)));
-    const stepUp = Math.max(19, Math.min(31, Math.round(cardH * 0.30)));
+    const cardR = Math.max(4, Math.min(10, Math.round(cardW * 0.115)));
+    const stepDown = isSpider
+      ? Math.max(6, Math.min(14, Math.round(cardH * 0.14)))
+      : Math.max(8, Math.min(15, Math.round(cardH * 0.16)));
+    const stepUp = isSpider
+      ? Math.max(16, Math.min(28, Math.round(cardH * 0.31)))
+      : Math.max(19, Math.min(31, Math.round(cardH * 0.30)));
 
-    layoutMetrics = { cardW, cardH, stepDown, stepUp, colGap, padX, hudH };
+    layoutMetrics = { cardW, cardH, stepDown, stepUp, colGap, padX, hudH, cols };
 
     const root = document.documentElement.style;
+    root.setProperty('--cols', String(cols));
     root.setProperty('--board-pad-x', padX + 'px');
     root.setProperty('--col-gap', colGap + 'px');
     root.setProperty('--card-w', cardW + 'px');
@@ -444,74 +573,132 @@
   }
 
   function renderAutofinish() {
-    const canFinish = !state.won && !autoFinishing &&
+    const canFinish = state.mode !== 'spider' && !state.won && !autoFinishing &&
       totalFaceDownCount() === 0 && totalFoundationCount() < 52;
     el.btnAutofinish.hidden = !canFinish;
   }
 
   function renderBoard(animateItems) {
-    // Stock
-    el.stock.innerHTML = '';
-    if (state.stock.length > 0) {
-      const back = createCardElement({ id: -1, faceUp: false }, null);
-      back.style.pointerEvents = 'none';
-      el.stock.appendChild(back);
-      const pill = document.createElement('span');
-      pill.className = 'stock-count-pill';
-      pill.textContent = String(state.stock.length);
-      el.stock.appendChild(pill);
-      el.stock.setAttribute('aria-label', 'Ťahať kartu z balíčka (' + state.stock.length + ')');
-    } else if (state.waste.length > 0) {
-      el.stock.innerHTML =
-        '<div class="stock-empty-glyph" aria-hidden="true">' +
-        '<svg viewBox="0 0 24 24">' +
-        '<path d="M17.5 8A6.5 6.5 0 1 0 18 14.5M17.5 3.5V8H13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>' +
-        '</svg></div>';
-      el.stock.setAttribute('aria-label', 'Otočiť odkladací balíček');
-    } else {
-      el.stock.setAttribute('aria-label', 'Balíček je prázdny');
+    const isSpider = state.mode === 'spider';
+    const colCount = isSpider ? 10 : 7;
+
+    el.topRowKlondike.hidden = isSpider;
+    el.topRowSpider.hidden = !isSpider;
+    for (let c = 7; c < 10; c++) {
+      el.tableaus[c].hidden = !isSpider;
     }
 
-    // Waste (render top 2 visually so underlying card shows subtly when drawn)
-    el.waste.innerHTML = '';
-    const wStart = Math.max(0, state.waste.length - 2);
-    for (let i = wStart; i < state.waste.length; i++) {
-      const card = state.waste[i];
-      const isTop = i === state.waste.length - 1;
-      const node = createCardElement(card, isTop ? { type: 'waste', idx: i } : null);
-      const baseZ = String(i + 1);
-      node.dataset.baseZ = baseZ;
-      node.style.zIndex = baseZ;
-      if (!isTop) {
-        node.style.pointerEvents = 'none';
+    if (isSpider) {
+      // Completed 13-card K -> A runs (8 slots)
+      const done = state.completedRuns || 0;
+      for (let f = 0; f < 8; f++) {
+        const slot = el.spiderRuns[f];
+        slot.innerHTML = '';
+        if (f < done) {
+          slot.classList.add('filled');
+          const kingNode = createCardElement({ id: -100 - f, suit: 0, rank: 13, color: 0, faceUp: true }, null);
+          kingNode.style.pointerEvents = 'none';
+          kingNode.dataset.baseZ = '1';
+          kingNode.style.zIndex = '1';
+          slot.appendChild(kingNode);
+        } else {
+          slot.classList.remove('filled');
+          const ph = document.createElement('span');
+          ph.className = 'foundation-placeholder';
+          ph.textContent = 'K';
+          slot.appendChild(ph);
+        }
       }
-      el.waste.appendChild(node);
-    }
 
-    // Foundations
-    for (let f = 0; f < 4; f++) {
-      const slot = el.foundations[f];
-      slot.innerHTML = '';
-      const pile = state.foundations[f];
-      if (pile.length === 0) {
-        const ph = document.createElement('span');
-        ph.className = 'foundation-placeholder';
-        ph.textContent = 'A';
-        slot.appendChild(ph);
+      // Spider stock (deals 10 cards across all 10 columns)
+      el.spiderStock.innerHTML = '';
+      const dealsLeft = Math.floor(state.stock.length / 10);
+      if (dealsLeft > 0) {
+        const layers = Math.min(2, dealsLeft - 1);
+        for (let l = layers; l >= 1; l--) {
+          const edge = document.createElement('div');
+          edge.className = 'spider-stock-edge';
+          edge.style.transform = 'translate3d(' + (-l * 2) + 'px, 0, 0)';
+          edge.style.zIndex = String(1 - l);
+          el.spiderStock.appendChild(edge);
+        }
+        const back = createCardElement({ id: -1, faceUp: false }, null);
+        back.style.pointerEvents = 'none';
+        back.style.zIndex = '3';
+        el.spiderStock.appendChild(back);
+        const pill = document.createElement('span');
+        pill.className = 'stock-count-pill';
+        pill.style.zIndex = '4';
+        pill.textContent = dealsLeft + '×';
+        el.spiderStock.appendChild(pill);
+        el.spiderStock.setAttribute('aria-label', 'Rozdať 10 nových kariet (zostáva ' + dealsLeft + ' rozdaní)');
       } else {
-        const top = pile[pile.length - 1];
-        const node = createCardElement(top, { type: 'foundation', foundation: f, idx: pile.length - 1 });
-        node.dataset.baseZ = '1';
-        node.style.zIndex = '1';
-        slot.appendChild(node);
+        el.spiderStock.setAttribute('aria-label', 'Balíček je prázdny');
+      }
+    } else {
+      // Klondike Stock
+      el.stock.innerHTML = '';
+      if (state.stock.length > 0) {
+        const back = createCardElement({ id: -1, faceUp: false }, null);
+        back.style.pointerEvents = 'none';
+        el.stock.appendChild(back);
+        const pill = document.createElement('span');
+        pill.className = 'stock-count-pill';
+        pill.textContent = String(state.stock.length);
+        el.stock.appendChild(pill);
+        el.stock.setAttribute('aria-label', 'Ťahať kartu z balíčka (' + state.stock.length + ')');
+      } else if (state.waste.length > 0) {
+        el.stock.innerHTML =
+          '<div class="stock-empty-glyph" aria-hidden="true">' +
+          '<svg viewBox="0 0 24 24">' +
+          '<path d="M17.5 8A6.5 6.5 0 1 0 18 14.5M17.5 3.5V8H13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>' +
+          '</svg></div>';
+        el.stock.setAttribute('aria-label', 'Otočiť odkladací balíček');
+      } else {
+        el.stock.setAttribute('aria-label', 'Balíček je prázdny');
+      }
+
+      // Klondike Waste (render top 2 visually)
+      el.waste.innerHTML = '';
+      const wStart = Math.max(0, state.waste.length - 2);
+      for (let i = wStart; i < state.waste.length; i++) {
+        const card = state.waste[i];
+        const isTop = i === state.waste.length - 1;
+        const node = createCardElement(card, isTop ? { type: 'waste', idx: i } : null);
+        const baseZ = String(i + 1);
+        node.dataset.baseZ = baseZ;
+        node.style.zIndex = baseZ;
+        if (!isTop) {
+          node.style.pointerEvents = 'none';
+        }
+        el.waste.appendChild(node);
+      }
+
+      // Klondike Foundations
+      for (let f = 0; f < 4; f++) {
+        const slot = el.foundations[f];
+        slot.innerHTML = '';
+        const pile = state.foundations[f];
+        if (pile.length === 0) {
+          const ph = document.createElement('span');
+          ph.className = 'foundation-placeholder';
+          ph.textContent = 'A';
+          slot.appendChild(ph);
+        } else {
+          const top = pile[pile.length - 1];
+          const node = createCardElement(top, { type: 'foundation', foundation: f, idx: pile.length - 1 });
+          node.dataset.baseZ = '1';
+          node.style.zIndex = '1';
+          slot.appendChild(node);
+        }
       }
     }
 
-    // Tableau
+    // Tableau (7 columns Klondike, 10 columns Spider)
     const tableauRect = el.tableaus[0].getBoundingClientRect();
     const maxAvailH = tableauRect.height || (window.innerHeight - 180);
 
-    for (let c = 0; c < 7; c++) {
+    for (let c = 0; c < colCount; c++) {
       const colEl = el.tableaus[c];
       colEl.innerHTML = '';
       const base = document.createElement('div');
@@ -520,10 +707,15 @@
 
       const colCards = state.tableau[c];
       const offsets = computeColumnOffsets(colCards, maxAvailH);
+      const movableStart = isSpider ? getSpiderMovableStart(colCards) : 0;
+
       for (let i = 0; i < colCards.length; i++) {
         const card = colCards[i];
         const src = card.faceUp ? { type: 'tableau', col: c, idx: i } : null;
         const node = createCardElement(card, src);
+        if (isSpider && card.faceUp && i < movableStart) {
+          node.classList.add('card-blocked');
+        }
         const baseZ = String(i + 1);
         node.style.setProperty('--card-y', offsets[i] + 'px');
         node.style.transform = 'translate3d(0, ' + offsets[i] + 'px, 0)';
@@ -536,7 +728,7 @@
     renderHud();
     renderAutofinish();
 
-    // Optional lightweight FLIP glide for tap-to-move (single card or full sub-stack)
+    // Optional lightweight FLIP glide for tap-to-move / Spider stock deals
     if (!reducedMotion && Array.isArray(animateItems) && animateItems.length > 0) {
       const animEntries = [];
       for (let k = 0; k < animateItems.length; k++) {
@@ -565,7 +757,6 @@
           entry.el.style.transition = 'none';
           entry.el.style.transform = 'translate3d(' + entry.dx + 'px, calc(' + entry.targetY + ' + ' + entry.dy + 'px), 0)';
         }
-        // Single reflow before starting all transitions cohesively
         animEntries[0].el.getBoundingClientRect();
         for (let k = 0; k < animEntries.length; k++) {
           const entry = animEntries[k];
@@ -586,13 +777,25 @@
   }
 
   function updateSeedAndMenuUI() {
+    const m = store.mode;
     const d = store.difficulty;
     const diffLabel = DIFF_LABELS[d] || d;
+    const modeMeta = MODE_META[m] || MODE_META.klondike;
+    const stateModeLabel = state.mode === 'spider' ? 'Pavúk' : 'Klasický';
+
     if (state.isDaily && state.dateStr) {
-      el.seedBadge.textContent = 'Denná výzva · ' + state.dateStr + ' · ' + DIFF_LABELS[state.difficulty];
+      el.seedBadge.textContent = 'Denná výzva · ' + stateModeLabel + ' · ' + state.dateStr + ' · ' + DIFF_LABELS[state.difficulty];
     } else {
-      el.seedBadge.textContent = 'Rozdanie #' + state.seedId + ' · ' + DIFF_LABELS[state.difficulty];
+      el.seedBadge.textContent = stateModeLabel + ' · #' + state.seedId + ' · ' + DIFF_LABELS[state.difficulty];
     }
+
+    el.modeHintLabel.textContent = modeMeta.hint;
+    el.diffHintLabel.textContent = modeMeta.diffHint;
+    el.modeButtons.forEach(function (btn) {
+      const active = btn.dataset.mode === m;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
 
     el.diffButtons.forEach(function (btn) {
       const active = btn.dataset.diff === d;
@@ -600,14 +803,14 @@
       btn.setAttribute('aria-pressed', active ? 'true' : 'false');
     });
 
-    el.recordsDiffLabel.textContent = diffLabel;
-    const rec = store.records[d];
+    el.recordsDiffLabel.textContent = modeMeta.label + ' · ' + diffLabel;
+    const rec = activeRecords(m)[d];
     el.recScore.textContent = rec.bestScore !== null ? String(rec.bestScore) : '—';
     el.recTime.textContent = rec.bestTime !== null ? formatTime(rec.bestTime) : '—';
     el.recMoves.textContent = rec.fewestMoves !== null ? String(rec.fewestMoves) : '—';
     el.recWins.textContent = String(rec.wins || 0);
 
-    const todayKey = DE.getLocalDateStr() + ':' + d;
+    const todayKey = dailyRecordKey(DE.getLocalDateStr(), m, d);
     el.dailyDoneBadge.hidden = !store.dailyDone[todayKey];
     el.btnResumeGame.hidden = !(state && state.moves > 0 && !state.won);
   }
@@ -676,6 +879,11 @@
 
   function canPlaceOnTableau(card, colIdx) {
     const col = state.tableau[colIdx];
+    if (state.mode === 'spider') {
+      if (col.length === 0) return true; // Any card or run allowed on empty Spider column
+      const top = col[col.length - 1];
+      return top.faceUp && top.rank === card.rank + 1;
+    }
     if (col.length === 0) return card.rank === 13;
     const top = col[col.length - 1];
     return top.faceUp && top.color !== card.color && top.rank === card.rank + 1;
@@ -684,6 +892,10 @@
   function isMovableTableauRun(colIdx, startIdx) {
     const col = state.tableau[colIdx];
     if (startIdx < 0 || startIdx >= col.length || !col[startIdx].faceUp) return false;
+    if (state.mode === 'spider') {
+      const movableStart = getSpiderMovableStart(col);
+      return movableStart !== -1 && startIdx >= movableStart;
+    }
     for (let i = startIdx; i < col.length - 1; i++) {
       const a = col[i];
       const b = col[i + 1];
@@ -696,10 +908,40 @@
     const col = state.tableau[colIdx];
     if (col.length > 0 && !col[col.length - 1].faceUp) {
       col[col.length - 1].faceUp = true;
-      adjustScore(5);
+      if (state.mode !== 'spider') adjustScore(5);
       return true;
     }
     return false;
+  }
+
+  function sweepSpiderCompletedRuns() {
+    let sweptAny = false;
+    let found = true;
+    while (found) {
+      found = false;
+      for (let c = 0; c < 10; c++) {
+        const col = state.tableau[c];
+        if (col.length < 13) continue;
+        let ok = true;
+        const base = col.length - 13;
+        for (let k = 0; k < 13; k++) {
+          const card = col[base + k];
+          if (!card.faceUp || card.rank !== 13 - k) {
+            ok = false;
+            break;
+          }
+        }
+        if (ok) {
+          col.splice(base);
+          state.completedRuns = (state.completedRuns || 0) + 1;
+          adjustScore(100);
+          revealTopIfNeeded(c);
+          sweptAny = true;
+          found = true;
+        }
+      }
+    }
+    return sweptAny;
   }
 
   function scoreFoundationPromotion(cardId) {
@@ -722,7 +964,58 @@
     }
   }
 
+  function executeSpiderStockDeal() {
+    if (state.mode !== 'spider' || state.won || autoFinishing || isModalOpen()) return;
+    if (state.stock.length < 10) return;
+
+    // Classic Spider rule: fill empty columns first when enough cards exist
+    if (totalSpiderTableauCards() >= 10) {
+      const empties = [];
+      for (let c = 0; c < 10; c++) {
+        if (state.tableau[c].length === 0) empties.push(c);
+      }
+      if (empties.length > 0) {
+        clearHint(false);
+        for (let i = 0; i < empties.length; i++) {
+          const emptyEl = el.tableaus[empties[i]].querySelector('.tableau-empty-base') || el.tableaus[empties[i]];
+          emptyEl.classList.add('hint-target');
+        }
+        showHintToast('Najprv zaplň prázdny stĺpec pred rozdaním');
+        hintTimer = setTimeout(function () { clearHint(false); }, 2500);
+        return;
+      }
+    }
+
+    clearHint(true);
+    ensureGameStarted();
+    pushUndoSnapshot();
+
+    const stockRect = el.spiderStock.getBoundingClientRect();
+    const animateItems = [];
+    for (let c = 0; c < 10; c++) {
+      const card = state.stock.pop();
+      card.faceUp = true;
+      state.tableau[c].push(card);
+      animateItems.push({ id: card.id, rect: stockRect });
+    }
+
+    adjustScore(-1);
+    state.moves++;
+    sweepSpiderCompletedRuns();
+    renderBoard(animateItems);
+
+    if ((state.completedRuns || 0) >= 8) {
+      handleWin();
+    } else {
+      saveStore();
+    }
+  }
+
   function executeStockClick() {
+    if (state.mode === 'spider') {
+      executeSpiderStockDeal();
+      return;
+    }
     if (state.won || autoFinishing || isModalOpen()) return;
     if (state.stock.length === 0 && state.waste.length === 0) return;
 
@@ -750,14 +1043,15 @@
 
   function executeMove(source, target, animateItems) {
     if (state.won || isModalOpen()) return false;
+    const isSpider = state.mode === 'spider';
 
     let movingCards;
     let leadCard;
-    if (source.type === 'waste') {
+    if (source.type === 'waste' && !isSpider) {
       if (state.waste.length === 0) return false;
       leadCard = state.waste[state.waste.length - 1];
       movingCards = [leadCard];
-    } else if (source.type === 'foundation') {
+    } else if (source.type === 'foundation' && !isSpider) {
       const pile = state.foundations[source.foundation];
       if (!pile || pile.length === 0) return false;
       leadCard = pile[pile.length - 1];
@@ -771,7 +1065,7 @@
     }
 
     // Validate destination
-    if (target.type === 'foundation') {
+    if (target.type === 'foundation' && !isSpider) {
       if (movingCards.length !== 1) return false;
       if (!canPlaceOnFoundation(leadCard, target.foundation)) return false;
       if (source.type === 'foundation' && source.foundation === target.foundation) return false;
@@ -796,6 +1090,24 @@
     }
 
     // Place on target & score
+    if (isSpider) {
+      for (let i = 0; i < movingCards.length; i++) {
+        movingCards[i].faceUp = true;
+        state.tableau[target.col].push(movingCards[i]);
+      }
+      revealTopIfNeeded(source.col);
+      adjustScore(-1);
+      state.moves++;
+      sweepSpiderCompletedRuns();
+      renderBoard(animateItems);
+      if ((state.completedRuns || 0) >= 8) {
+        handleWin();
+      } else {
+        saveStore();
+      }
+      return true;
+    }
+
     if (target.type === 'foundation') {
       leadCard.faceUp = true;
       state.foundations[target.foundation].push(leadCard);
@@ -831,6 +1143,36 @@
   }
 
   function findBestTapTarget(source) {
+    if (state.mode === 'spider') {
+      if (source.type !== 'tableau') return null;
+      const col = state.tableau[source.col];
+      if (!isMovableTableauRun(source.col, source.idx)) return null;
+      const leadCard = col[source.idx];
+
+      // Pick rank+1 column with the longest existing descending run
+      let bestCol = -1;
+      let bestRunLen = -1;
+      let emptyCol = -1;
+      for (let c = 0; c < 10; c++) {
+        if (c === source.col) continue;
+        const dst = state.tableau[c];
+        if (dst.length === 0) {
+          if (emptyCol === -1) emptyCol = c;
+          continue;
+        }
+        if (canPlaceOnTableau(leadCard, c)) {
+          const runLen = dst.length - getSpiderMovableStart(dst);
+          if (runLen > bestRunLen) {
+            bestRunLen = runLen;
+            bestCol = c;
+          }
+        }
+      }
+      if (bestCol !== -1) return { type: 'tableau', col: bestCol };
+      if (emptyCol !== -1 && source.idx > 0) return { type: 'tableau', col: emptyCol };
+      return null;
+    }
+
     let leadCard;
     let isSingle = false;
     if (source.type === 'waste') {
@@ -926,7 +1268,105 @@
     el.hintToast.hidden = false;
   }
 
+  function findSpiderHints() {
+    const hints = [];
+
+    function tableauTargetEl(colIdx) {
+      const col = state.tableau[colIdx];
+      if (col.length === 0) {
+        return el.tableaus[colIdx].querySelector('.tableau-empty-base') || el.tableaus[colIdx];
+      }
+      const lastCard = col[col.length - 1];
+      return el.tableaus[colIdx].querySelector('[data-card-id="' + lastCard.id + '"]') || el.tableaus[colIdx];
+    }
+
+    for (let c = 0; c < 10; c++) {
+      const col = state.tableau[c];
+      if (!col.length) continue;
+      const movableStart = getSpiderMovableStart(col);
+      if (movableStart === -1) continue;
+      const colNodes = el.tableaus[c].querySelectorAll('.card');
+      const lead = col[movableStart];
+      const srcRunLen = col.length - movableStart;
+      const uncoversDown = movableStart > 0 && !col[movableStart - 1].faceUp;
+      const unblocksFaceUp = movableStart > 0 && col[movableStart - 1].faceUp && col[movableStart - 1].rank !== lead.rank + 1;
+      const freesCol = movableStart === 0;
+
+      let usedEmpty = false;
+      for (let dst = 0; dst < 10; dst++) {
+        if (dst === c) continue;
+        const dstCol = state.tableau[dst];
+        if (dstCol.length === 0) {
+          if (freesCol || usedEmpty) continue;
+          if (!uncoversDown && !unblocksFaceUp) continue;
+          usedEmpty = true;
+          const srcEls = [];
+          for (let k = movableStart; k < colNodes.length; k++) srcEls.push(colNodes[k]);
+          hints.push({
+            prio: uncoversDown ? 68 : 65,
+            sourceEls: srcEls,
+            targetEl: tableauTargetEl(dst),
+            text: cardLabel(lead) + ' → Prázdny stĺpec'
+          });
+          continue;
+        }
+
+        const dstTop = dstCol[dstCol.length - 1];
+        if (!dstTop.faceUp || dstTop.rank !== lead.rank + 1) continue;
+        const dstStart = getSpiderMovableStart(dstCol);
+        const dstRunLen = dstCol.length - dstStart;
+        const completesRun = dstRunLen + srcRunLen >= 13;
+
+        let prio = -1;
+        if (completesRun) prio = 130;
+        else if (uncoversDown) prio = 100 + movableStart;
+        else if (unblocksFaceUp) prio = 92 + dstRunLen;
+        else if (freesCol) prio = 84 + dstRunLen;
+        else if (dstRunLen > srcRunLen) prio = 72;
+
+        if (prio === -1) continue;
+        const srcEls = [];
+        for (let k = movableStart; k < colNodes.length; k++) srcEls.push(colNodes[k]);
+        hints.push({
+          prio,
+          sourceEls: srcEls,
+          targetEl: tableauTargetEl(dst),
+          text: cardLabel(lead) + ' → ' + cardLabel(dstTop)
+        });
+      }
+
+      // Also catch partial sequence splits ONLY if it directly completes a 13-card K->A run
+      for (let sIdx = movableStart + 1; sIdx < col.length; sIdx++) {
+        const subLead = col[sIdx];
+        const subLen = col.length - sIdx;
+        for (let dst = 0; dst < 10; dst++) {
+          if (dst === c) continue;
+          const dstCol = state.tableau[dst];
+          if (!dstCol.length) continue;
+          const dstTop = dstCol[dstCol.length - 1];
+          if (!dstTop.faceUp || dstTop.rank !== subLead.rank + 1) continue;
+          const dstStart = getSpiderMovableStart(dstCol);
+          const dstRunLen = dstCol.length - dstStart;
+          if (dstRunLen + subLen >= 13) {
+            const srcEls = [];
+            for (let k = sIdx; k < colNodes.length; k++) srcEls.push(colNodes[k]);
+            hints.push({
+              prio: 128,
+              sourceEls: srcEls,
+              targetEl: tableauTargetEl(dst),
+              text: cardLabel(subLead) + ' → ' + cardLabel(dstTop)
+            });
+          }
+        }
+      }
+    }
+
+    hints.sort(function (a, b) { return b.prio - a.prio; });
+    return hints;
+  }
+
   function findSmartHints() {
+    if (state.mode === 'spider') return findSpiderHints();
     const hints = [];
 
     // Helper: check if any King sits above face-down cards or is on waste top
@@ -1102,6 +1542,36 @@
       }
       if (h.targetEl) h.targetEl.classList.add('hint-target');
       showHintToast(h.text);
+    } else if (state.mode === 'spider') {
+      if (state.stock.length >= 10) {
+        let emptyIdx = -1;
+        for (let c = 0; c < 10; c++) {
+          if (state.tableau[c].length === 0) { emptyIdx = c; break; }
+        }
+        if (emptyIdx !== -1 && totalSpiderTableauCards() >= 10) {
+          let srcEl = null;
+          let srcCard = null;
+          for (let c = 0; c < 10; c++) {
+            const col = state.tableau[c];
+            if (col.length >= 2) {
+              const start = getSpiderMovableStart(col);
+              srcCard = col[start];
+              srcEl = el.tableaus[c].querySelector('[data-card-id="' + srcCard.id + '"]');
+              break;
+            }
+          }
+          const emptyEl = el.tableaus[emptyIdx].querySelector('.tableau-empty-base') || el.tableaus[emptyIdx];
+          if (srcEl) srcEl.classList.add('hint-source');
+          emptyEl.classList.add('hint-target');
+          showHintToast(srcCard ? (cardLabel(srcCard) + ' → Prázdny stĺpec') : 'Najprv zaplň prázdny stĺpec pred rozdaním');
+        } else {
+          el.spiderStock.classList.add('hint-source');
+          showHintToast('Rozdaj nové karty na všetkých 10 stĺpcov');
+        }
+      } else {
+        if (!el.btnUndo.disabled) el.btnUndo.classList.add('hint-source');
+        showHintToast('Žiadny ďalší ťah — skús Späť alebo Novú hru');
+      }
     } else if (state.stock.length + state.waste.length > 0 && hasPlayableCycleCard()) {
       el.stock.classList.add('hint-source');
       showHintToast(state.stock.length > 0 ? 'Ťahaj kartu z balíčka' : 'Otoč odkladací balíček');
@@ -1227,8 +1697,10 @@
     el.btnAutofinish.hidden = true;
     el.btnUndo.disabled = true;
 
+    const m = state.mode === 'spider' ? 'spider' : 'klondike';
+    const mLabel = m === 'spider' ? 'Pavúk' : 'Klasický';
     const d = state.difficulty;
-    const rec = store.records[d];
+    const rec = activeRecords(m)[d];
     const isNewScore = rec.bestScore === null || state.score > rec.bestScore;
     const isNewTime = rec.bestTime === null || state.elapsedSec < rec.bestTime;
     const isNewMoves = rec.fewestMoves === null || state.moves < rec.fewestMoves;
@@ -1239,7 +1711,7 @@
     rec.wins = (rec.wins || 0) + 1;
 
     if (state.isDaily && state.dateStr) {
-      const key = state.dateStr + ':' + d;
+      const key = dailyRecordKey(state.dateStr, m, d);
       const prev = store.dailyDone[key];
       if (!prev || state.score > prev.score) {
         store.dailyDone[key] = {
@@ -1249,10 +1721,10 @@
         };
       }
       el.winTitle.textContent = 'Denná výzva splnená!';
-      el.winSubtitle.textContent = state.dateStr + ' · ' + DIFF_LABELS[d];
+      el.winSubtitle.textContent = mLabel + ' · ' + state.dateStr + ' · ' + DIFF_LABELS[d];
     } else {
       el.winTitle.textContent = 'Výhra!';
-      el.winSubtitle.textContent = DIFF_LABELS[d] + ' · #' + state.seedId;
+      el.winSubtitle.textContent = mLabel + ' · ' + DIFF_LABELS[d] + ' · #' + state.seedId;
     }
 
     el.winScore.textContent = String(state.score);
@@ -1272,12 +1744,14 @@
   // -------------------------------------------------------------------------
   // Deal Lifecycle & Idle Prefetch Buffer
   // -------------------------------------------------------------------------
-  function recordRecentSeed(seedId) {
+  function recordRecentSeed(seedId, mode) {
     if (!seedId) return;
-    if (store.recentSeeds.indexOf(seedId) === -1) {
-      store.recentSeeds.push(seedId);
-      if (store.recentSeeds.length > MAX_HISTORY_SEEDS) {
-        store.recentSeeds = store.recentSeeds.slice(-MAX_HISTORY_SEEDS);
+    const list = activeRecentSeeds(mode);
+    if (list.indexOf(seedId) === -1) {
+      list.push(seedId);
+      if (list.length > MAX_HISTORY_SEEDS) {
+        if (mode === 'spider') store.recentSpiderSeeds = list.slice(-MAX_HISTORY_SEEDS);
+        else store.recentSeeds = list.slice(-MAX_HISTORY_SEEDS);
       }
     }
   }
@@ -1294,21 +1768,25 @@
   }
 
   function schedulePrefetch() {
+    const targetMode = store.mode;
     const targetDiff = store.difficulty;
-    if (prefetchBuffer && prefetchBuffer.difficulty === targetDiff) return;
+    if (prefetchBuffer && prefetchBuffer.mode === targetMode && prefetchBuffer.difficulty === targetDiff) return;
     if (prefetchBusy) return;
     cancelPrefetch();
 
     const run = function () {
       prefetchHandle = null;
-      if (prefetchBuffer && prefetchBuffer.difficulty === store.difficulty) return;
+      if (prefetchBuffer && prefetchBuffer.mode === store.mode && prefetchBuffer.difficulty === store.difficulty) return;
       prefetchBusy = true;
+      const mode = store.mode;
       const diff = store.difficulty;
-      const deal = DE.generateRandomDeal(diff, store.recentSeeds);
+      const deal = mode === 'spider'
+        ? DE.generateRandomSpiderDeal(diff, store.recentSpiderSeeds)
+        : DE.generateRandomDeal(diff, store.recentSeeds);
       prefetchBusy = false;
-      // Store only if user didn't switch difficulty while generating
-      if (diff === store.difficulty) {
-        prefetchBuffer = { difficulty: diff, deal };
+      // Store only if user didn't switch mode or difficulty while generating
+      if (mode === store.mode && diff === store.difficulty) {
+        prefetchBuffer = { mode, difficulty: diff, deal };
       }
     };
 
@@ -1325,7 +1803,7 @@
     undoStack = [];
     state = initStateFromDeal(deal);
     if (!deal.isDaily) {
-      recordRecentSeed(deal.seedId);
+      recordRecentSeed(deal.seedId, state.mode);
     }
     el.winModal.hidden = true;
     el.menuModal.hidden = true;
@@ -1338,8 +1816,9 @@
   }
 
   function startNewRandomGame() {
+    const mode = store.mode;
     const diff = store.difficulty;
-    if (prefetchBuffer && prefetchBuffer.difficulty === diff) {
+    if (prefetchBuffer && prefetchBuffer.mode === mode && prefetchBuffer.difficulty === diff) {
       const deal = prefetchBuffer.deal;
       prefetchBuffer = null;
       applyDeal(deal);
@@ -1350,7 +1829,9 @@
     el.btnNewGame.textContent = 'Miešam…';
     el.btnNewGame.disabled = true;
     setTimeout(function () {
-      const deal = DE.generateRandomDeal(diff, store.recentSeeds);
+      const deal = mode === 'spider'
+        ? DE.generateRandomSpiderDeal(diff, store.recentSpiderSeeds)
+        : DE.generateRandomDeal(diff, store.recentSeeds);
       el.btnNewGame.textContent = 'Nová hra';
       el.btnNewGame.disabled = false;
       applyDeal(deal);
@@ -1358,12 +1839,15 @@
   }
 
   function startDailyGame() {
+    const mode = store.mode;
     const diff = store.difficulty;
     const today = DE.getLocalDateStr();
     // NEVER use the random prefetch buffer for Denná výzva
     el.btnDailyGame.disabled = true;
     setTimeout(function () {
-      const deal = DE.generateDailyDeal(today, diff);
+      const deal = mode === 'spider'
+        ? DE.generateDailySpiderDeal(today, diff)
+        : DE.generateDailyDeal(today, diff);
       el.btnDailyGame.disabled = false;
       applyDeal(deal);
     }, 16);
@@ -1397,13 +1881,15 @@
   }
 
   function findBestDropTarget(dragRect, source, movingCards) {
+    const isSpider = state.mode === 'spider';
+    const colCount = isSpider ? 10 : 7;
     const leadCard = movingCards[0];
     let bestTarget = null;
     let bestArea = 0;
     const minArea = layoutMetrics.cardW * layoutMetrics.cardH * 0.14;
 
-    // Check foundations (single cards only)
-    if (movingCards.length === 1 && source.type !== 'foundation') {
+    // Check foundations (Klondike single cards only)
+    if (!isSpider && movingCards.length === 1 && source.type !== 'foundation') {
       for (let f = 0; f < 4; f++) {
         if (!canPlaceOnFoundation(leadCard, f)) continue;
         const r = el.foundations[f].getBoundingClientRect();
@@ -1415,8 +1901,8 @@
       }
     }
 
-    // Check tableau columns
-    for (let c = 0; c < 7; c++) {
+    // Check tableau columns (7 Klondike, 10 Spider)
+    for (let c = 0; c < colCount; c++) {
       if (source.type === 'tableau' && c === source.col) continue;
       if (!canPlaceOnTableau(leadCard, c)) continue;
       const col = state.tableau[c];
@@ -1465,12 +1951,12 @@
     let movingCards;
     let sourceEls = [];
 
-    if (srcType === 'waste') {
+    if (srcType === 'waste' && state.mode !== 'spider') {
       if (!state.waste.length) return;
       source = { type: 'waste' };
       movingCards = [state.waste[state.waste.length - 1]];
       sourceEls = [cardEl];
-    } else if (srcType === 'foundation') {
+    } else if (srcType === 'foundation' && state.mode !== 'spider') {
       const fIdx = Number(cardEl.dataset.srcFound);
       const pile = state.foundations[fIdx];
       if (!pile || !pile.length) return;
@@ -1480,7 +1966,14 @@
     } else if (srcType === 'tableau') {
       const col = Number(cardEl.dataset.srcCol);
       const idx = Number(cardEl.dataset.srcIdx);
-      if (!isMovableTableauRun(col, idx)) return;
+      if (!isMovableTableauRun(col, idx)) {
+        if (state.mode === 'spider' && state.tableau[col] && state.tableau[col][idx] && state.tableau[col][idx].faceUp) {
+          shakeCardById(state.tableau[col][idx].id);
+          showHintToast('Najprv uvoľni karty navrchu postupky');
+          hintTimer = setTimeout(function () { clearHint(false); }, 1900);
+        }
+        return;
+      }
       source = { type: 'tableau', col, idx };
       movingCards = state.tableau[col].slice(idx);
       const colNodes = el.tableaus[col].querySelectorAll('.card');
@@ -1634,7 +2127,8 @@
 
   function closeMenu() {
     hideResetConfirm();
-    if (state && !state.started && state.moves === 0 && !state.isDaily && state.difficulty !== store.difficulty) {
+    if (state && !state.started && state.moves === 0 && !state.isDaily &&
+        (state.mode !== store.mode || state.difficulty !== store.difficulty)) {
       startNewRandomGame();
       return;
     }
@@ -1652,6 +2146,14 @@
       if (ev.key === 'Enter' || ev.key === ' ') {
         ev.preventDefault();
         executeStockClick();
+      }
+    });
+
+    el.spiderStock.addEventListener('click', executeSpiderStockDeal);
+    el.spiderStock.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        executeSpiderStockDeal();
       }
     });
 
@@ -1674,13 +2176,25 @@
       openMenu();
     });
 
+    el.modeButtons.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const nextMode = btn.dataset.mode;
+        if (nextMode !== 'klondike' && nextMode !== 'spider') return;
+        if (store.mode === nextMode) return;
+        store.mode = nextMode;
+        prefetchBuffer = null;
+        saveStore();
+        updateSeedAndMenuUI();
+        schedulePrefetch();
+      });
+    });
+
     el.diffButtons.forEach(function (btn) {
       btn.addEventListener('click', function () {
         const nextDiff = btn.dataset.diff;
         if (DE.DIFFICULTIES.indexOf(nextDiff) === -1) return;
         if (store.difficulty === nextDiff) return;
         store.difficulty = nextDiff;
-        // Invalidate random prefetch buffer when switching difficulty
         prefetchBuffer = null;
         saveStore();
         updateSeedAndMenuUI();
@@ -1695,6 +2209,7 @@
     el.btnResetNo.addEventListener('click', hideResetConfirm);
     el.btnResetYes.addEventListener('click', function () {
       store.records = defaultRecords();
+      store.spiderRecords = defaultRecords();
       store.dailyDone = {};
       hideResetConfirm();
       saveStore();
@@ -1772,16 +2287,20 @@
   function init() {
     injectSvgDefs();
     bindEvents();
-    updateLayoutMetrics();
 
     if (isValidGameSnapshot(store.currentGame)) {
       state = store.currentGame;
+      if (!state.mode) state.mode = 'klondike';
       if (state.started && !state.won) startTimerIfNeeded();
+      updateLayoutMetrics();
       renderBoard();
       updateSeedAndMenuUI();
       schedulePrefetch();
     } else {
-      const initialDeal = DE.generateRandomDeal(store.difficulty, store.recentSeeds);
+      updateLayoutMetrics();
+      const initialDeal = store.mode === 'spider'
+        ? DE.generateRandomSpiderDeal(store.difficulty, store.recentSpiderSeeds)
+        : DE.generateRandomDeal(store.difficulty, store.recentSeeds);
       applyDeal(initialDeal);
     }
 
