@@ -1,0 +1,1479 @@
+/*
+ * Solitér — Offline-first Klondike Solitaire (Slovak UI)
+ * Rules: Draw 1, unlimited stock redeals, full Undo, identical across all 4 difficulties.
+ */
+(function () {
+  'use strict';
+
+  const DE = window.DealEngine;
+  const STORAGE_KEY = 'soliter_pwa_v1';
+  const MAX_HISTORY_SEEDS = 100;
+  const MAX_UNDO_STEPS = 400;
+  const DRAG_THRESHOLD_PX = 7;
+
+  const DIFF_LABELS = {
+    easy: 'Ľahká',
+    medium: 'Stredná',
+    hard: 'Ťažká',
+    expert: 'Expert'
+  };
+
+  // Suit order matches dealEngine.js: 0=♠, 1=♥, 2=♣, 3=♦
+  const SUIT_SYMBOLS = ['♠', '♥', '♣', '♦'];
+  const SUIT_NAMES = ['pika', 'srdce', 'kríž', 'káro'];
+  const RANK_LABELS = ['', 'A', '2', '3', '4', '5', '6', '7', '8', '9', '10', 'J', 'Q', 'K'];
+  const COURT_SET = { 11: true, 12: true, 13: true };
+
+  // Clean geometric Swiss SVG paths (24x24 viewBox)
+  const SUIT_PATHS = [
+    // 0: Spade ♠
+    'M12 2.2C9.5 6.4 3.5 10.1 3.5 14.3c0 2.5 1.9 4.3 4.3 4.3 1.5 0 2.8-.7 3.5-1.9-.2 1.8-.9 3.6-2.2 5.1h5.8c-1.3-1.5-2-3.3-2.2-5.1.7 1.2 2 1.9 3.5 1.9 2.4 0 4.3-1.8 4.3-4.3 0-4.2-6-7.9-8.5-12.1z',
+    // 1: Heart ♥
+    'M12 21.3s-8.6-5.2-8.6-11.2c0-2.9 2.2-5.1 4.9-5.1 1.7 0 3.1.9 3.7 2.2.6-1.3 2-2.2 3.7-2.2 2.7 0 4.9 2.2 4.9 5.1 0 6-8.6 11.2-8.6 11.2z',
+    // 2: Club ♣
+    'M12 2.8a3.8 3.8 0 0 0-3.4 5.5A3.9 3.9 0 0 0 3.3 12a3.9 3.9 0 0 0 6.4 3c.5-.4 1-.9 1.4-1.5-.2 2.5-.9 5.2-2.3 7.7h6.4c-1.4-2.5-2.1-5.2-2.3-7.7.4.6.9 1.1 1.4 1.5a3.9 3.9 0 0 0 6.4-3 3.9 3.9 0 0 0-5.3-3.7A3.8 3.8 0 0 0 12 2.8z',
+    // 3: Diamond ♦
+    'M12 2.2 20.1 12 12 21.8 3.9 12z'
+  ];
+
+  // -------------------------------------------------------------------------
+  // Persistent Storage (always try/catch wrapped)
+  // -------------------------------------------------------------------------
+  function defaultRecords() {
+    const rec = {};
+    DE.DIFFICULTIES.forEach(function (d) {
+      rec[d] = { bestScore: null, bestTime: null, fewestMoves: null, wins: 0 };
+    });
+    return rec;
+  }
+
+  function defaultStore() {
+    return {
+      difficulty: 'medium',
+      records: defaultRecords(),
+      dailyDone: {},      // key: "YYYY-MM-DD:diff" -> { score, time, moves }
+      recentSeeds: [],    // rolling last 100 random deal IDs
+      currentGame: null   // saved unfinished game snapshot
+    };
+  }
+
+  function loadStore() {
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (!raw) return defaultStore();
+      const parsed = JSON.parse(raw);
+      const base = defaultStore();
+      if (DE.DIFFICULTIES.indexOf(parsed.difficulty) !== -1) {
+        base.difficulty = parsed.difficulty;
+      }
+      if (parsed.records && typeof parsed.records === 'object') {
+        DE.DIFFICULTIES.forEach(function (d) {
+          const r = parsed.records[d];
+          if (r && typeof r === 'object') {
+            base.records[d] = {
+              bestScore: typeof r.bestScore === 'number' ? r.bestScore : null,
+              bestTime: typeof r.bestTime === 'number' ? r.bestTime : null,
+              fewestMoves: typeof r.fewestMoves === 'number' ? r.fewestMoves : null,
+              wins: typeof r.wins === 'number' ? r.wins : 0
+            };
+          }
+        });
+      }
+      if (parsed.dailyDone && typeof parsed.dailyDone === 'object') {
+        base.dailyDone = parsed.dailyDone;
+      }
+      if (Array.isArray(parsed.recentSeeds)) {
+        base.recentSeeds = parsed.recentSeeds.slice(-MAX_HISTORY_SEEDS);
+      }
+      if (parsed.currentGame && typeof parsed.currentGame === 'object') {
+        base.currentGame = parsed.currentGame;
+      }
+      return base;
+    } catch (_) {
+      return defaultStore();
+    }
+  }
+
+  function saveStore() {
+    try {
+      store.currentGame = state && !state.won ? serializeGameState() : null;
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(store));
+    } catch (_) {
+      // Ignore quota / privacy mode failures cleanly
+    }
+  }
+
+  const store = loadStore();
+
+  // -------------------------------------------------------------------------
+  // Runtime State
+  // -------------------------------------------------------------------------
+  let state = null;
+  let undoStack = [];
+  let timerHandle = null;
+  let autoFinishHandle = null;
+  let autoFinishing = false;
+  let prefetchBuffer = null; // { difficulty, deal }
+  let prefetchHandle = null;
+  let prefetchBusy = false;
+  let activeDrag = null;
+  let reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  let layoutMetrics = { cardW: 48, cardH: 67, stepDown: 11, stepUp: 21 };
+
+  // DOM refs
+  const el = {
+    app: document.getElementById('app'),
+    hud: document.getElementById('hud'),
+    board: document.getElementById('board'),
+    score: document.getElementById('stat-score'),
+    time: document.getElementById('stat-time'),
+    moves: document.getElementById('stat-moves'),
+    btnUndo: document.getElementById('btn-undo'),
+    btnMenu: document.getElementById('btn-menu'),
+    btnAutofinish: document.getElementById('btn-autofinish'),
+    stock: document.getElementById('stock-slot'),
+    waste: document.getElementById('waste-slot'),
+    foundations: [
+      document.getElementById('foundation-0'),
+      document.getElementById('foundation-1'),
+      document.getElementById('foundation-2'),
+      document.getElementById('foundation-3')
+    ],
+    tableaus: [
+      document.getElementById('tableau-0'),
+      document.getElementById('tableau-1'),
+      document.getElementById('tableau-2'),
+      document.getElementById('tableau-3'),
+      document.getElementById('tableau-4'),
+      document.getElementById('tableau-5'),
+      document.getElementById('tableau-6')
+    ],
+    dragLayer: document.getElementById('drag-layer'),
+    menuModal: document.getElementById('menu-modal'),
+    btnMenuClose: document.getElementById('btn-menu-close'),
+    seedBadge: document.getElementById('seed-badge'),
+    btnNewGame: document.getElementById('btn-new-game'),
+    btnDailyGame: document.getElementById('btn-daily-game'),
+    dailyDoneBadge: document.getElementById('daily-done-badge'),
+    diffButtons: Array.prototype.slice.call(document.querySelectorAll('.diff-btn')),
+    recordsDiffLabel: document.getElementById('records-diff-label'),
+    recScore: document.getElementById('rec-score'),
+    recTime: document.getElementById('rec-time'),
+    recMoves: document.getElementById('rec-moves'),
+    recWins: document.getElementById('rec-wins'),
+    offlineStatus: document.getElementById('offline-status'),
+    btnResetStats: document.getElementById('btn-reset-stats'),
+    resetConfirm: document.getElementById('reset-confirm'),
+    btnResetYes: document.getElementById('btn-reset-yes'),
+    btnResetNo: document.getElementById('btn-reset-no'),
+    winModal: document.getElementById('win-modal'),
+    winTitle: document.getElementById('win-title'),
+    winSubtitle: document.getElementById('win-subtitle'),
+    winScore: document.getElementById('win-score'),
+    winTime: document.getElementById('win-time'),
+    winMoves: document.getElementById('win-moves'),
+    winRecScore: document.getElementById('win-rec-score'),
+    winRecTime: document.getElementById('win-rec-time'),
+    winRecMoves: document.getElementById('win-rec-moves'),
+    btnWinNew: document.getElementById('btn-win-new'),
+    btnWinMenu: document.getElementById('btn-win-menu')
+  };
+
+  // Inject shared inline SVG gradients once (berry-crimson & plum-charcoal)
+  function injectSvgDefs() {
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('width', '0');
+    svg.setAttribute('height', '0');
+    svg.setAttribute('aria-hidden', 'true');
+    svg.style.position = 'absolute';
+    svg.style.pointerEvents = 'none';
+    svg.innerHTML =
+      '<defs>' +
+      '<linearGradient id="sg-red" x1="0" y1="0" x2="0.4" y2="1">' +
+      '<stop offset="0%" stop-color="#cf386d"/>' +
+      '<stop offset="100%" stop-color="#a82454"/>' +
+      '</linearGradient>' +
+      '<linearGradient id="sg-black" x1="0" y1="0" x2="0.3" y2="1">' +
+      '<stop offset="0%" stop-color="#3d1c4f"/>' +
+      '<stop offset="100%" stop-color="#220d2e"/>' +
+      '</linearGradient>' +
+      '</defs>';
+    document.body.insertBefore(svg, document.body.firstChild);
+  }
+
+  // -------------------------------------------------------------------------
+  // Card helpers & serialization
+  // -------------------------------------------------------------------------
+  function cloneCard(c) {
+    return { id: c.id, suit: c.suit, rank: c.rank, color: c.color, faceUp: !!c.faceUp };
+  }
+
+  function cloneState(s) {
+    return {
+      seedId: s.seedId,
+      difficulty: s.difficulty,
+      isDaily: s.isDaily,
+      dateStr: s.dateStr || null,
+      tableau: s.tableau.map(function (col) { return col.map(cloneCard); }),
+      foundations: s.foundations.map(function (pile) { return pile.map(cloneCard); }),
+      stock: s.stock.map(cloneCard),
+      waste: s.waste.map(cloneCard),
+      score: s.score,
+      moves: s.moves,
+      elapsedSec: s.elapsedSec,
+      started: s.started,
+      won: s.won,
+      foundationDebt: Object.assign({}, s.foundationDebt || {})
+    };
+  }
+
+  function serializeGameState() {
+    return cloneState(state);
+  }
+
+  function isValidGameSnapshot(snap) {
+    if (!snap || !Array.isArray(snap.tableau) || snap.tableau.length !== 7) return false;
+    if (!Array.isArray(snap.foundations) || snap.foundations.length !== 4) return false;
+    if (!Array.isArray(snap.stock) || !Array.isArray(snap.waste)) return false;
+    let total = snap.stock.length + snap.waste.length;
+    for (let c = 0; c < 7; c++) {
+      if (!Array.isArray(snap.tableau[c])) return false;
+      total += snap.tableau[c].length;
+    }
+    for (let f = 0; f < 4; f++) {
+      if (!Array.isArray(snap.foundations[f])) return false;
+      total += snap.foundations[f].length;
+    }
+    return total === 52;
+  }
+
+  function initStateFromDeal(deal) {
+    return {
+      seedId: deal.seedId,
+      difficulty: deal.difficulty,
+      isDaily: !!deal.isDaily,
+      dateStr: deal.dateStr || null,
+      tableau: deal.tableau.map(function (col) { return col.map(cloneCard); }),
+      foundations: [[], [], [], []],
+      stock: deal.stock.map(cloneCard),
+      waste: [],
+      score: 0,
+      moves: 0,
+      elapsedSec: 0,
+      started: false,
+      won: false,
+      foundationDebt: {}
+    };
+  }
+
+  function formatTime(sec) {
+    const s = Math.max(0, Math.floor(sec || 0));
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return String(m).padStart(2, '0') + ':' + String(rem).padStart(2, '0');
+  }
+
+  function totalFoundationCount() {
+    return state.foundations[0].length + state.foundations[1].length +
+      state.foundations[2].length + state.foundations[3].length;
+  }
+
+  function totalFaceDownCount() {
+    let n = 0;
+    for (let c = 0; c < 7; c++) {
+      const col = state.tableau[c];
+      for (let i = 0; i < col.length; i++) {
+        if (!col[i].faceUp) n++;
+      }
+    }
+    return n;
+  }
+
+  // -------------------------------------------------------------------------
+  // Responsive card sizing (fits 7 columns cleanly from 360px phones to PC)
+  // -------------------------------------------------------------------------
+  function updateLayoutMetrics() {
+    const appRect = el.app.getBoundingClientRect();
+    const vw = appRect.width || window.innerWidth;
+    const vh = appRect.height || window.innerHeight;
+
+    const colGap = vw >= 720 ? 10 : (vw >= 480 ? 7 : 4);
+    const padX = vw >= 720 ? 16 : (vw >= 480 ? 10 : 6);
+    const hudH = vw >= 520 ? 52 : 46;
+    const rowGap = Math.max(8, Math.min(14, Math.round(vh * 0.015)));
+
+    const maxBoardW = Math.min(vw, 960);
+    const availW = maxBoardW - padX * 2 - colGap * 6;
+    const maxWFromWidth = Math.floor(availW / 7);
+
+    // Reserve HUD + board padding + row gap + breathing room for stacked tableau cards
+    const availH = vh - hudH - 20 - rowGap;
+    const maxHFromHeight = Math.floor(availH / 3.2);
+    const maxWFromHeight = Math.floor(maxHFromHeight / 1.4);
+
+    // On portrait phones width dominates; on short landscape windows height dominates
+    const cardW = Math.max(38, Math.min(104, maxWFromWidth, vw > vh * 1.15 ? maxWFromHeight : maxWFromWidth));
+    const cardH = Math.round(cardW * 1.4);
+    const cardR = Math.max(5, Math.min(10, Math.round(cardW * 0.115)));
+    const stepDown = Math.max(8, Math.min(15, Math.round(cardH * 0.16)));
+    const stepUp = Math.max(19, Math.min(31, Math.round(cardH * 0.30)));
+
+    layoutMetrics = { cardW, cardH, stepDown, stepUp, colGap, padX, hudH };
+
+    const root = document.documentElement.style;
+    root.setProperty('--board-pad-x', padX + 'px');
+    root.setProperty('--col-gap', colGap + 'px');
+    root.setProperty('--card-w', cardW + 'px');
+    root.setProperty('--card-h', cardH + 'px');
+    root.setProperty('--card-r', cardR + 'px');
+    root.setProperty('--step-down', stepDown + 'px');
+    root.setProperty('--step-up', stepUp + 'px');
+    root.setProperty('--hud-h', hudH + 'px');
+  }
+
+  // -------------------------------------------------------------------------
+  // Card DOM builders (pure CSS + inline SVG)
+  // -------------------------------------------------------------------------
+  function suitSvg(suit, className) {
+    const gradId = (suit & 1) === 1 ? 'sg-red' : 'sg-black';
+    return '<svg class="' + className + '" viewBox="0 0 24 24" aria-hidden="true">' +
+      '<path d="' + SUIT_PATHS[suit] + '" fill="url(#' + gradId + ')"/>' +
+      '</svg>';
+  }
+
+  function createCardElement(card, sourceInfo) {
+    const div = document.createElement('div');
+    div.dataset.cardId = String(card.id);
+
+    if (!card.faceUp) {
+      div.className = 'card card-back';
+      div.innerHTML = '<div class="card-back-inner"></div>';
+      return div;
+    }
+
+    const isRed = (card.suit & 1) === 1;
+    div.className = 'card card-face ' + (isRed ? 'card-red' : 'card-black');
+    const rankStr = RANK_LABELS[card.rank];
+
+    let centerHtml;
+    if (COURT_SET[card.rank]) {
+      centerHtml =
+        '<div class="card-court-badge">' +
+        '<span class="card-court-letter">' + rankStr + '</span>' +
+        suitSvg(card.suit, 'card-court-suit') +
+        '</div>';
+    } else {
+      centerHtml = suitSvg(card.suit, 'card-center-suit');
+    }
+
+    div.innerHTML =
+      '<div class="card-top">' +
+      '<span class="card-rank">' + rankStr + '</span>' +
+      suitSvg(card.suit, 'card-mini-suit') +
+      '</div>' +
+      '<div class="card-center">' + centerHtml + '</div>' +
+      '<span class="card-accent-bar" aria-hidden="true"></span>';
+
+    div.setAttribute('aria-label', rankStr + ' ' + SUIT_NAMES[card.suit]);
+
+    if (sourceInfo) {
+      div.dataset.srcType = sourceInfo.type;
+      if (sourceInfo.col !== undefined) div.dataset.srcCol = String(sourceInfo.col);
+      if (sourceInfo.idx !== undefined) div.dataset.srcIdx = String(sourceInfo.idx);
+      if (sourceInfo.foundation !== undefined) div.dataset.srcFound = String(sourceInfo.foundation);
+      div.addEventListener('pointerdown', onCardPointerDown);
+    }
+
+    return div;
+  }
+
+  function computeColumnOffsets(colCards, maxAvailH) {
+    const offsets = new Array(colCards.length);
+    if (colCards.length === 0) return offsets;
+
+    let downCount = 0;
+    let upCount = 0;
+    for (let i = 0; i < colCards.length - 1; i++) {
+      if (colCards[i].faceUp) upCount++;
+      else downCount++;
+    }
+
+    let stepD = layoutMetrics.stepDown;
+    let stepU = layoutMetrics.stepUp;
+    const rawSpan = downCount * stepD + upCount * stepU;
+    const maxSpan = Math.max(40, maxAvailH - layoutMetrics.cardH - 8);
+
+    if (rawSpan > maxSpan && rawSpan > 0) {
+      const ratio = maxSpan / rawSpan;
+      stepD = Math.max(5, Math.floor(stepD * ratio));
+      stepU = Math.max(14, Math.floor(stepU * ratio));
+      // If still overflowing with very long face-up stack, tighten proportionally
+      const newSpan = downCount * stepD + upCount * stepU;
+      if (newSpan > maxSpan) {
+        const upBudget = Math.max(12 * upCount, maxSpan - downCount * 4);
+        stepD = downCount > 0 ? Math.max(3, Math.floor((maxSpan - Math.min(newSpan, upBudget)) / downCount)) : 0;
+        stepU = upCount > 0 ? Math.max(11, Math.floor(Math.max(0, maxSpan - downCount * stepD) / upCount)) : 0;
+      }
+    }
+
+    let y = 0;
+    for (let i = 0; i < colCards.length; i++) {
+      offsets[i] = y;
+      if (i < colCards.length - 1) {
+        y += colCards[i].faceUp ? stepU : stepD;
+      }
+    }
+    return offsets;
+  }
+
+  // -------------------------------------------------------------------------
+  // Rendering
+  // -------------------------------------------------------------------------
+  function renderHud() {
+    el.score.textContent = String(state.score);
+    el.time.textContent = formatTime(state.elapsedSec);
+    el.moves.textContent = String(state.moves);
+    el.btnUndo.disabled = undoStack.length === 0 || autoFinishing || state.won;
+  }
+
+  function renderAutofinish() {
+    const canFinish = !state.won && !autoFinishing &&
+      totalFaceDownCount() === 0 && totalFoundationCount() < 52;
+    el.btnAutofinish.hidden = !canFinish;
+  }
+
+  function renderBoard(animateCardId, fromRect) {
+    // Stock
+    el.stock.innerHTML = '';
+    if (state.stock.length > 0) {
+      const back = createCardElement({ id: -1, faceUp: false }, null);
+      back.style.pointerEvents = 'none';
+      el.stock.appendChild(back);
+      const pill = document.createElement('span');
+      pill.className = 'stock-count-pill';
+      pill.textContent = String(state.stock.length);
+      el.stock.appendChild(pill);
+      el.stock.setAttribute('aria-label', 'Ťahať kartu z balíčka (' + state.stock.length + ')');
+    } else if (state.waste.length > 0) {
+      el.stock.innerHTML =
+        '<div class="stock-empty-glyph" aria-hidden="true">' +
+        '<svg viewBox="0 0 24 24">' +
+        '<path d="M17.5 8A6.5 6.5 0 1 0 18 14.5M17.5 3.5V8H13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/>' +
+        '</svg></div>';
+      el.stock.setAttribute('aria-label', 'Otočiť odkladací balíček');
+    } else {
+      el.stock.setAttribute('aria-label', 'Balíček je prázdny');
+    }
+
+    // Waste (render top 2 visually so underlying card shows subtly when drawn)
+    el.waste.innerHTML = '';
+    const wStart = Math.max(0, state.waste.length - 2);
+    for (let i = wStart; i < state.waste.length; i++) {
+      const card = state.waste[i];
+      const isTop = i === state.waste.length - 1;
+      const node = createCardElement(card, isTop ? { type: 'waste', idx: i } : null);
+      if (!isTop) {
+        node.style.pointerEvents = 'none';
+      }
+      el.waste.appendChild(node);
+    }
+
+    // Foundations
+    for (let f = 0; f < 4; f++) {
+      const slot = el.foundations[f];
+      slot.innerHTML = '';
+      const pile = state.foundations[f];
+      if (pile.length === 0) {
+        const ph = document.createElement('span');
+        ph.className = 'foundation-placeholder';
+        ph.textContent = 'A';
+        slot.appendChild(ph);
+      } else {
+        const top = pile[pile.length - 1];
+        const node = createCardElement(top, { type: 'foundation', foundation: f, idx: pile.length - 1 });
+        slot.appendChild(node);
+      }
+    }
+
+    // Tableau
+    const tableauRect = el.tableaus[0].getBoundingClientRect();
+    const maxAvailH = tableauRect.height || (window.innerHeight - 180);
+
+    for (let c = 0; c < 7; c++) {
+      const colEl = el.tableaus[c];
+      colEl.innerHTML = '';
+      const base = document.createElement('div');
+      base.className = 'tableau-empty-base';
+      colEl.appendChild(base);
+
+      const colCards = state.tableau[c];
+      const offsets = computeColumnOffsets(colCards, maxAvailH);
+      for (let i = 0; i < colCards.length; i++) {
+        const card = colCards[i];
+        const src = card.faceUp ? { type: 'tableau', col: c, idx: i } : null;
+        const node = createCardElement(card, src);
+        node.style.setProperty('--card-y', offsets[i] + 'px');
+        node.style.transform = 'translate3d(0, ' + offsets[i] + 'px, 0)';
+        node.style.zIndex = String(i + 1);
+        colEl.appendChild(node);
+      }
+    }
+
+    renderHud();
+    renderAutofinish();
+
+    // Optional lightweight FLIP glide for tap-to-move
+    if (!reducedMotion && animateCardId !== undefined && fromRect) {
+      const movedEl = el.board.querySelector('[data-card-id="' + animateCardId + '"]');
+      if (movedEl) {
+        const toRect = movedEl.getBoundingClientRect();
+        const dx = fromRect.left - toRect.left;
+        const dy = fromRect.top - toRect.top;
+        const targetY = movedEl.style.getPropertyValue('--card-y') || '0px';
+        if (Math.abs(dx) > 2 || Math.abs(dy) > 2) {
+          movedEl.style.zIndex = '600';
+          movedEl.style.transition = 'none';
+          movedEl.style.transform = 'translate3d(' + dx + 'px, calc(' + targetY + ' + ' + dy + 'px), 0)';
+          movedEl.getBoundingClientRect();
+          movedEl.style.transition = 'transform 160ms cubic-bezier(0.22, 1, 0.36, 1)';
+          movedEl.style.transform = 'translate3d(0, ' + targetY + ', 0)';
+          setTimeout(function () {
+            if (movedEl.isConnected) {
+              movedEl.style.transition = '';
+              movedEl.style.zIndex = '';
+            }
+          }, 180);
+        }
+      }
+    }
+  }
+
+  function updateSeedAndMenuUI() {
+    const d = store.difficulty;
+    const diffLabel = DIFF_LABELS[d] || d;
+    if (state.isDaily && state.dateStr) {
+      el.seedBadge.textContent = 'Denná výzva · ' + state.dateStr + ' · ' + DIFF_LABELS[state.difficulty];
+    } else {
+      el.seedBadge.textContent = 'Rozdanie #' + state.seedId + ' · ' + DIFF_LABELS[state.difficulty];
+    }
+
+    el.diffButtons.forEach(function (btn) {
+      const active = btn.dataset.diff === d;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+
+    el.recordsDiffLabel.textContent = diffLabel;
+    const rec = store.records[d];
+    el.recScore.textContent = rec.bestScore !== null ? String(rec.bestScore) : '—';
+    el.recTime.textContent = rec.bestTime !== null ? formatTime(rec.bestTime) : '—';
+    el.recMoves.textContent = rec.fewestMoves !== null ? String(rec.fewestMoves) : '—';
+    el.recWins.textContent = String(rec.wins || 0);
+
+    const todayKey = DE.getLocalDateStr() + ':' + d;
+    el.dailyDoneBadge.hidden = !store.dailyDone[todayKey];
+  }
+
+  // -------------------------------------------------------------------------
+  // Timer (starts on first move; pauses on Menu, Win, or hidden tab)
+  // -------------------------------------------------------------------------
+  function isModalOpen() {
+    return !el.menuModal.hidden || !el.winModal.hidden;
+  }
+
+  function startTimerIfNeeded() {
+    if (timerHandle) return;
+    timerHandle = setInterval(function () {
+      if (!state || !state.started || state.won || isModalOpen() || document.hidden) return;
+      state.elapsedSec++;
+      el.time.textContent = formatTime(state.elapsedSec);
+    }, 1000);
+  }
+
+  function ensureGameStarted() {
+    if (!state.started) {
+      state.started = true;
+      startTimerIfNeeded();
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Klondike Rules & Scoring
+  // -------------------------------------------------------------------------
+  function pushUndoSnapshot() {
+    undoStack.push(cloneState(state));
+    if (undoStack.length > MAX_UNDO_STEPS) {
+      undoStack.shift();
+    }
+  }
+
+  function adjustScore(delta) {
+    const next = state.score + delta;
+    const clamped = Math.max(0, next);
+    const actualDelta = clamped - state.score;
+    state.score = clamped;
+    return actualDelta;
+  }
+
+  function canPlaceOnFoundation(card, foundIdx) {
+    const pile = state.foundations[foundIdx];
+    if (pile.length === 0) return card.rank === 1;
+    const top = pile[pile.length - 1];
+    return top.suit === card.suit && card.rank === top.rank + 1;
+  }
+
+  function findLegalFoundation(card) {
+    // Prefer matching pile first, otherwise first empty pile for Ace
+    if (card.rank === 1) {
+      for (let f = 0; f < 4; f++) {
+        if (state.foundations[f].length === 0) return f;
+      }
+      return -1;
+    }
+    for (let f = 0; f < 4; f++) {
+      if (canPlaceOnFoundation(card, f)) return f;
+    }
+    return -1;
+  }
+
+  function canPlaceOnTableau(card, colIdx) {
+    const col = state.tableau[colIdx];
+    if (col.length === 0) return card.rank === 13;
+    const top = col[col.length - 1];
+    return top.faceUp && top.color !== card.color && top.rank === card.rank + 1;
+  }
+
+  function isMovableTableauRun(colIdx, startIdx) {
+    const col = state.tableau[colIdx];
+    if (startIdx < 0 || startIdx >= col.length || !col[startIdx].faceUp) return false;
+    for (let i = startIdx; i < col.length - 1; i++) {
+      const a = col[i];
+      const b = col[i + 1];
+      if (!b.faceUp || a.color === b.color || a.rank !== b.rank + 1) return false;
+    }
+    return true;
+  }
+
+  function revealTopIfNeeded(colIdx) {
+    const col = state.tableau[colIdx];
+    if (col.length > 0 && !col[col.length - 1].faceUp) {
+      col[col.length - 1].faceUp = true;
+      adjustScore(5);
+      return true;
+    }
+    return false;
+  }
+
+  function scoreFoundationPromotion(cardId) {
+    const debt = state.foundationDebt[cardId] || 0;
+    if (debt > 0) {
+      const paid = Math.min(10, debt);
+      state.foundationDebt[cardId] = debt - paid;
+      const leftover = 10 - paid;
+      if (leftover > 0) adjustScore(leftover);
+    } else {
+      adjustScore(10);
+    }
+  }
+
+  function scoreFoundationDemotion(cardId) {
+    const actual = adjustScore(-15); // negative or 0
+    const unpaid = 15 + actual;
+    if (unpaid > 0) {
+      state.foundationDebt[cardId] = (state.foundationDebt[cardId] || 0) + unpaid;
+    }
+  }
+
+  function executeStockClick() {
+    if (state.won || autoFinishing || isModalOpen()) return;
+    if (state.stock.length === 0 && state.waste.length === 0) return;
+
+    ensureGameStarted();
+    pushUndoSnapshot();
+
+    if (state.stock.length > 0) {
+      const card = state.stock.pop();
+      card.faceUp = true;
+      state.waste.push(card);
+    } else {
+      // Exact waste reversal so earliest-drawn card comes out first again
+      state.stock = state.waste.slice().reverse().map(function (c) {
+        c.faceUp = false;
+        return c;
+      });
+      state.waste = [];
+    }
+
+    state.moves++;
+    renderBoard();
+    saveStore();
+  }
+
+  function executeMove(source, target, animateFromRect) {
+    if (state.won || isModalOpen()) return false;
+
+    let movingCards;
+    let leadCard;
+    if (source.type === 'waste') {
+      if (state.waste.length === 0) return false;
+      leadCard = state.waste[state.waste.length - 1];
+      movingCards = [leadCard];
+    } else if (source.type === 'foundation') {
+      const pile = state.foundations[source.foundation];
+      if (!pile || pile.length === 0) return false;
+      leadCard = pile[pile.length - 1];
+      movingCards = [leadCard];
+    } else if (source.type === 'tableau') {
+      if (!isMovableTableauRun(source.col, source.idx)) return false;
+      movingCards = state.tableau[source.col].slice(source.idx);
+      leadCard = movingCards[0];
+    } else {
+      return false;
+    }
+
+    // Validate destination
+    if (target.type === 'foundation') {
+      if (movingCards.length !== 1) return false;
+      if (!canPlaceOnFoundation(leadCard, target.foundation)) return false;
+      if (source.type === 'foundation' && source.foundation === target.foundation) return false;
+    } else if (target.type === 'tableau') {
+      if (source.type === 'tableau' && source.col === target.col) return false;
+      if (!canPlaceOnTableau(leadCard, target.col)) return false;
+    } else {
+      return false;
+    }
+
+    ensureGameStarted();
+    pushUndoSnapshot();
+
+    // Remove from source
+    if (source.type === 'waste') {
+      state.waste.pop();
+    } else if (source.type === 'foundation') {
+      state.foundations[source.foundation].pop();
+    } else if (source.type === 'tableau') {
+      state.tableau[source.col].splice(source.idx);
+    }
+
+    // Place on target & score
+    if (target.type === 'foundation') {
+      leadCard.faceUp = true;
+      state.foundations[target.foundation].push(leadCard);
+      if (source.type !== 'foundation') {
+        scoreFoundationPromotion(leadCard.id);
+      }
+      if (source.type === 'tableau') {
+        revealTopIfNeeded(source.col);
+      }
+    } else if (target.type === 'tableau') {
+      for (let i = 0; i < movingCards.length; i++) {
+        movingCards[i].faceUp = true;
+        state.tableau[target.col].push(movingCards[i]);
+      }
+      if (source.type === 'waste') {
+        adjustScore(5);
+      } else if (source.type === 'foundation') {
+        scoreFoundationDemotion(leadCard.id);
+      } else if (source.type === 'tableau') {
+        revealTopIfNeeded(source.col);
+      }
+    }
+
+    state.moves++;
+    renderBoard(animateFromRect ? leadCard.id : undefined, animateFromRect);
+
+    if (totalFoundationCount() === 52) {
+      handleWin();
+    } else {
+      saveStore();
+    }
+    return true;
+  }
+
+  function findBestTapTarget(source) {
+    let leadCard;
+    let isSingle = false;
+    if (source.type === 'waste') {
+      if (!state.waste.length) return null;
+      leadCard = state.waste[state.waste.length - 1];
+      isSingle = true;
+    } else if (source.type === 'foundation') {
+      const pile = state.foundations[source.foundation];
+      if (!pile.length) return null;
+      leadCard = pile[pile.length - 1];
+      isSingle = true;
+    } else if (source.type === 'tableau') {
+      const col = state.tableau[source.col];
+      if (!isMovableTableauRun(source.col, source.idx)) return null;
+      leadCard = col[source.idx];
+      isSingle = source.idx === col.length - 1;
+    } else {
+      return null;
+    }
+
+    // 1. Foundation first (for single cards not already on foundation)
+    if (isSingle && source.type !== 'foundation') {
+      const fIdx = findLegalFoundation(leadCard);
+      if (fIdx !== -1) {
+        return { type: 'foundation', foundation: fIdx };
+      }
+    }
+
+    // 2. Non-empty legal tableau columns
+    let emptyCol = -1;
+    for (let c = 0; c < 7; c++) {
+      if (source.type === 'tableau' && c === source.col) continue;
+      if (state.tableau[c].length === 0) {
+        if (emptyCol === -1) emptyCol = c;
+        continue;
+      }
+      if (canPlaceOnTableau(leadCard, c)) {
+        return { type: 'tableau', col: c };
+      }
+    }
+
+    // 3. Empty tableau column for Kings (skip moving a base King from one empty column to another)
+    if (leadCard.rank === 13 && emptyCol !== -1) {
+      if (source.type === 'tableau' && source.idx === 0) return null;
+      return { type: 'tableau', col: emptyCol };
+    }
+
+    return null;
+  }
+
+  function handleUndo() {
+    if (undoStack.length === 0 || autoFinishing || state.won) return;
+    const prev = undoStack.pop();
+    // Preserve active elapsed timer so undo never rewinds the clock backward unfairly
+    const curElapsed = state.elapsedSec;
+    const curStarted = state.started;
+    state = prev;
+    state.elapsedSec = curElapsed;
+    state.started = curStarted;
+    renderBoard();
+    saveStore();
+  }
+
+  // -------------------------------------------------------------------------
+  // Auto-finish
+  // -------------------------------------------------------------------------
+  function stepAutoFinish() {
+    if (!state || state.won) {
+      stopAutoFinish();
+      return;
+    }
+
+    // Find lowest playable card across tableau tops first, then waste/stock
+    for (let c = 0; c < 7; c++) {
+      const col = state.tableau[c];
+      if (!col.length) continue;
+      const top = col[col.length - 1];
+      const fIdx = findLegalFoundation(top);
+      if (fIdx !== -1) {
+        col.pop();
+        state.foundations[fIdx].push(top);
+        scoreFoundationPromotion(top.id);
+        state.moves++;
+        renderBoard();
+        if (totalFoundationCount() === 52) {
+          stopAutoFinish();
+          handleWin();
+          return;
+        }
+        autoFinishHandle = setTimeout(stepAutoFinish, reducedMotion ? 10 : 42);
+        return;
+      }
+    }
+
+    if (state.waste.length) {
+      const top = state.waste[state.waste.length - 1];
+      const fIdx = findLegalFoundation(top);
+      if (fIdx !== -1) {
+        state.waste.pop();
+        state.foundations[fIdx].push(top);
+        scoreFoundationPromotion(top.id);
+        state.moves++;
+        renderBoard();
+        if (totalFoundationCount() === 52) {
+          stopAutoFinish();
+          handleWin();
+          return;
+        }
+        autoFinishHandle = setTimeout(stepAutoFinish, reducedMotion ? 10 : 42);
+        return;
+      }
+    }
+
+    // Cycle stock/waste one step until next foundation card surfaces
+    if (state.stock.length > 0) {
+      const c = state.stock.pop();
+      c.faceUp = true;
+      state.waste.push(c);
+    } else if (state.waste.length > 0) {
+      state.stock = state.waste.slice().reverse().map(function (c) {
+        c.faceUp = false;
+        return c;
+      });
+      state.waste = [];
+    } else {
+      stopAutoFinish();
+      return;
+    }
+    state.moves++;
+    renderBoard();
+    autoFinishHandle = setTimeout(stepAutoFinish, reducedMotion ? 8 : 28);
+  }
+
+  function startAutoFinish() {
+    if (autoFinishing || state.won || totalFaceDownCount() > 0) return;
+    autoFinishing = true;
+    ensureGameStarted();
+    el.btnAutofinish.hidden = true;
+    el.btnUndo.disabled = true;
+    stepAutoFinish();
+  }
+
+  function stopAutoFinish() {
+    autoFinishing = false;
+    if (autoFinishHandle) {
+      clearTimeout(autoFinishHandle);
+      autoFinishHandle = null;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Win Handling & Records
+  // -------------------------------------------------------------------------
+  function handleWin() {
+    state.won = true;
+    stopAutoFinish();
+    el.btnAutofinish.hidden = true;
+    el.btnUndo.disabled = true;
+
+    const d = state.difficulty;
+    const rec = store.records[d];
+    const isNewScore = rec.bestScore === null || state.score > rec.bestScore;
+    const isNewTime = rec.bestTime === null || state.elapsedSec < rec.bestTime;
+    const isNewMoves = rec.fewestMoves === null || state.moves < rec.fewestMoves;
+
+    if (isNewScore) rec.bestScore = state.score;
+    if (isNewTime) rec.bestTime = state.elapsedSec;
+    if (isNewMoves) rec.fewestMoves = state.moves;
+    rec.wins = (rec.wins || 0) + 1;
+
+    if (state.isDaily && state.dateStr) {
+      const key = state.dateStr + ':' + d;
+      const prev = store.dailyDone[key];
+      if (!prev || state.score > prev.score) {
+        store.dailyDone[key] = {
+          score: state.score,
+          time: state.elapsedSec,
+          moves: state.moves
+        };
+      }
+      el.winTitle.textContent = 'Denná výzva splnená!';
+      el.winSubtitle.textContent = state.dateStr + ' · ' + DIFF_LABELS[d];
+    } else {
+      el.winTitle.textContent = 'Výhra!';
+      el.winSubtitle.textContent = DIFF_LABELS[d] + ' · #' + state.seedId;
+    }
+
+    el.winScore.textContent = String(state.score);
+    el.winTime.textContent = formatTime(state.elapsedSec);
+    el.winMoves.textContent = String(state.moves);
+    el.winRecScore.hidden = !isNewScore;
+    el.winRecTime.hidden = !isNewTime;
+    el.winRecMoves.hidden = !isNewMoves;
+
+    store.currentGame = null;
+    saveStore();
+    updateSeedAndMenuUI();
+    el.winModal.hidden = false;
+    schedulePrefetch();
+  }
+
+  // -------------------------------------------------------------------------
+  // Deal Lifecycle & Idle Prefetch Buffer
+  // -------------------------------------------------------------------------
+  function recordRecentSeed(seedId) {
+    if (!seedId) return;
+    if (store.recentSeeds.indexOf(seedId) === -1) {
+      store.recentSeeds.push(seedId);
+      if (store.recentSeeds.length > MAX_HISTORY_SEEDS) {
+        store.recentSeeds = store.recentSeeds.slice(-MAX_HISTORY_SEEDS);
+      }
+    }
+  }
+
+  function cancelPrefetch() {
+    if (prefetchHandle !== null) {
+      if (typeof window.cancelIdleCallback === 'function') {
+        window.cancelIdleCallback(prefetchHandle);
+      } else {
+        clearTimeout(prefetchHandle);
+      }
+      prefetchHandle = null;
+    }
+  }
+
+  function schedulePrefetch() {
+    const targetDiff = store.difficulty;
+    if (prefetchBuffer && prefetchBuffer.difficulty === targetDiff) return;
+    if (prefetchBusy) return;
+    cancelPrefetch();
+
+    const run = function () {
+      prefetchHandle = null;
+      if (prefetchBuffer && prefetchBuffer.difficulty === store.difficulty) return;
+      prefetchBusy = true;
+      const diff = store.difficulty;
+      const deal = DE.generateRandomDeal(diff, store.recentSeeds);
+      prefetchBusy = false;
+      // Store only if user didn't switch difficulty while generating
+      if (diff === store.difficulty) {
+        prefetchBuffer = { difficulty: diff, deal };
+      }
+    };
+
+    if (typeof window.requestIdleCallback === 'function') {
+      prefetchHandle = window.requestIdleCallback(run, { timeout: 600 });
+    } else {
+      prefetchHandle = setTimeout(run, 180);
+    }
+  }
+
+  function applyDeal(deal) {
+    stopAutoFinish();
+    undoStack = [];
+    state = initStateFromDeal(deal);
+    if (!deal.isDaily) {
+      recordRecentSeed(deal.seedId);
+    }
+    el.winModal.hidden = true;
+    el.menuModal.hidden = true;
+    hideResetConfirm();
+    updateLayoutMetrics();
+    renderBoard();
+    updateSeedAndMenuUI();
+    saveStore();
+    schedulePrefetch();
+  }
+
+  function startNewRandomGame() {
+    const diff = store.difficulty;
+    if (prefetchBuffer && prefetchBuffer.difficulty === diff) {
+      const deal = prefetchBuffer.deal;
+      prefetchBuffer = null;
+      applyDeal(deal);
+      return;
+    }
+
+    // Subtle "Miešam…" state only when click catches generation unbuffered
+    el.btnNewGame.textContent = 'Miešam…';
+    el.btnNewGame.disabled = true;
+    setTimeout(function () {
+      const deal = DE.generateRandomDeal(diff, store.recentSeeds);
+      el.btnNewGame.textContent = 'Nová hra';
+      el.btnNewGame.disabled = false;
+      applyDeal(deal);
+    }, 16);
+  }
+
+  function startDailyGame() {
+    const diff = store.difficulty;
+    const today = DE.getLocalDateStr();
+    // NEVER use the random prefetch buffer for Denná výzva
+    el.btnDailyGame.disabled = true;
+    setTimeout(function () {
+      const deal = DE.generateDailyDeal(today, diff);
+      el.btnDailyGame.disabled = false;
+      applyDeal(deal);
+    }, 16);
+  }
+
+  // -------------------------------------------------------------------------
+  // Pointer Events: Dual Input (Tap-to-move + Drag-and-drop)
+  // -------------------------------------------------------------------------
+  function clearDropHighlights() {
+    const highlighted = el.board.querySelectorAll('.drop-highlight');
+    for (let i = 0; i < highlighted.length; i++) {
+      highlighted[i].classList.remove('drop-highlight');
+    }
+  }
+
+  function shakeCardById(cardId) {
+    const node = el.board.querySelector('[data-card-id="' + cardId + '"]');
+    if (!node) return;
+    node.classList.remove('card-shake');
+    node.offsetWidth; // trigger reflow to restart short shake
+    node.classList.add('card-shake');
+    setTimeout(function () {
+      node.classList.remove('card-shake');
+    }, 170);
+  }
+
+  function rectOverlapArea(a, b) {
+    const xOverlap = Math.max(0, Math.min(a.right, b.right) - Math.max(a.left, b.left));
+    const yOverlap = Math.max(0, Math.min(a.bottom, b.bottom) - Math.max(a.top, b.top));
+    return xOverlap * yOverlap;
+  }
+
+  function findBestDropTarget(dragRect, source, movingCards) {
+    const leadCard = movingCards[0];
+    let bestTarget = null;
+    let bestArea = 0;
+    const minArea = layoutMetrics.cardW * layoutMetrics.cardH * 0.14;
+
+    // Check foundations (single cards only)
+    if (movingCards.length === 1 && source.type !== 'foundation') {
+      for (let f = 0; f < 4; f++) {
+        if (!canPlaceOnFoundation(leadCard, f)) continue;
+        const r = el.foundations[f].getBoundingClientRect();
+        const area = rectOverlapArea(dragRect, r);
+        if (area > minArea && area > bestArea) {
+          bestArea = area;
+          bestTarget = { type: 'foundation', foundation: f, el: el.foundations[f] };
+        }
+      }
+    }
+
+    // Check tableau columns
+    for (let c = 0; c < 7; c++) {
+      if (source.type === 'tableau' && c === source.col) continue;
+      if (!canPlaceOnTableau(leadCard, c)) continue;
+      const col = state.tableau[c];
+      let targetRect;
+      let highlightEl;
+      if (col.length === 0) {
+        highlightEl = el.tableaus[c].querySelector('.tableau-empty-base') || el.tableaus[c];
+        targetRect = highlightEl.getBoundingClientRect();
+      } else {
+        const lastCard = col[col.length - 1];
+        highlightEl = el.tableaus[c].querySelector('[data-card-id="' + lastCard.id + '"]') || el.tableaus[c];
+        targetRect = highlightEl.getBoundingClientRect();
+        // Expand target rect slightly downward to make dropping onto long stacks effortless
+        targetRect = {
+          left: targetRect.left - 4,
+          right: targetRect.right + 4,
+          top: targetRect.top - 10,
+          bottom: targetRect.bottom + 24
+        };
+      }
+      const area = rectOverlapArea(dragRect, targetRect);
+      if (area > minArea && area > bestArea) {
+        bestArea = area;
+        bestTarget = { type: 'tableau', col: c, el: highlightEl };
+      }
+    }
+
+    return bestTarget;
+  }
+
+  function onCardPointerDown(ev) {
+    if (ev.button !== 0 && ev.pointerType === 'mouse') return;
+    if (state.won || autoFinishing || isModalOpen()) return;
+    if (activeDrag) return;
+
+    const cardEl = ev.currentTarget;
+    const srcType = cardEl.dataset.srcType;
+    let source;
+    let movingCards;
+    let sourceEls = [];
+
+    if (srcType === 'waste') {
+      if (!state.waste.length) return;
+      source = { type: 'waste' };
+      movingCards = [state.waste[state.waste.length - 1]];
+      sourceEls = [cardEl];
+    } else if (srcType === 'foundation') {
+      const fIdx = Number(cardEl.dataset.srcFound);
+      const pile = state.foundations[fIdx];
+      if (!pile || !pile.length) return;
+      source = { type: 'foundation', foundation: fIdx };
+      movingCards = [pile[pile.length - 1]];
+      sourceEls = [cardEl];
+    } else if (srcType === 'tableau') {
+      const col = Number(cardEl.dataset.srcCol);
+      const idx = Number(cardEl.dataset.srcIdx);
+      if (!isMovableTableauRun(col, idx)) return;
+      source = { type: 'tableau', col, idx };
+      movingCards = state.tableau[col].slice(idx);
+      const colNodes = el.tableaus[col].querySelectorAll('.card');
+      for (let i = idx; i < colNodes.length; i++) sourceEls.push(colNodes[i]);
+    } else {
+      return;
+    }
+
+    ev.preventDefault();
+    const startRect = cardEl.getBoundingClientRect();
+    activeDrag = {
+      pointerId: ev.pointerId,
+      startX: ev.clientX,
+      startY: ev.clientY,
+      startRect,
+      offsetX: ev.clientX - startRect.left,
+      offsetY: ev.clientY - startRect.top,
+      source,
+      movingCards,
+      sourceEls,
+      dragging: false,
+      stackEl: null
+    };
+
+    try { cardEl.setPointerCapture(ev.pointerId); } catch (_) {}
+    window.addEventListener('pointermove', onWindowPointerMove, { passive: false });
+    window.addEventListener('pointerup', onWindowPointerUp);
+    window.addEventListener('pointercancel', onWindowPointerUp);
+  }
+
+  function startDragVisual(drag) {
+    drag.dragging = true;
+    const stack = document.createElement('div');
+    stack.className = 'drag-stack';
+    const step = layoutMetrics.stepUp;
+    for (let i = 0; i < drag.movingCards.length; i++) {
+      const node = createCardElement(drag.movingCards[i], null);
+      node.style.transform = 'translate3d(0, ' + (i * step) + 'px, 0)';
+      node.style.zIndex = String(i + 1);
+      stack.appendChild(node);
+    }
+    stack.style.height = (layoutMetrics.cardH + (drag.movingCards.length - 1) * step) + 'px';
+    el.dragLayer.appendChild(stack);
+    drag.stackEl = stack;
+
+    drag.sourceEls.forEach(function (n) {
+      n.classList.add('card-hidden-during-drag');
+    });
+  }
+
+  function onWindowPointerMove(ev) {
+    if (!activeDrag || ev.pointerId !== activeDrag.pointerId) return;
+    const dx = ev.clientX - activeDrag.startX;
+    const dy = ev.clientY - activeDrag.startY;
+
+    if (!activeDrag.dragging && Math.hypot(dx, dy) > DRAG_THRESHOLD_PX) {
+      startDragVisual(activeDrag);
+    }
+
+    if (activeDrag.dragging) {
+      ev.preventDefault();
+      const x = ev.clientX - activeDrag.offsetX;
+      const y = ev.clientY - activeDrag.offsetY;
+      activeDrag.stackEl.style.transform = 'translate3d(' + x + 'px, ' + y + 'px, 0)';
+
+      clearDropHighlights();
+      const dragRect = {
+        left: x,
+        top: y,
+        right: x + layoutMetrics.cardW,
+        bottom: y + layoutMetrics.cardH
+      };
+      const best = findBestDropTarget(dragRect, activeDrag.source, activeDrag.movingCards);
+      if (best && best.el) {
+        best.el.classList.add('drop-highlight');
+      }
+    }
+  }
+
+  function cleanupDragListeners() {
+    window.removeEventListener('pointermove', onWindowPointerMove);
+    window.removeEventListener('pointerup', onWindowPointerUp);
+    window.removeEventListener('pointercancel', onWindowPointerUp);
+  }
+
+  function finishSnapBack(drag) {
+    if (!drag.stackEl) return;
+    if (reducedMotion) {
+      el.dragLayer.innerHTML = '';
+      drag.sourceEls.forEach(function (n) { n.classList.remove('card-hidden-during-drag'); });
+      return;
+    }
+    const stack = drag.stackEl;
+    stack.style.transition = 'transform 160ms cubic-bezier(0.22, 1, 0.36, 1)';
+    stack.style.transform = 'translate3d(' + drag.startRect.left + 'px, ' + drag.startRect.top + 'px, 0)';
+    setTimeout(function () {
+      if (stack.parentNode) stack.parentNode.removeChild(stack);
+      drag.sourceEls.forEach(function (n) { n.classList.remove('card-hidden-during-drag'); });
+    }, 170);
+  }
+
+  function onWindowPointerUp(ev) {
+    if (!activeDrag || ev.pointerId !== activeDrag.pointerId) return;
+    const drag = activeDrag;
+    activeDrag = null;
+    cleanupDragListeners();
+    clearDropHighlights();
+
+    if (!drag.dragging) {
+      // Tap-to-move
+      const target = findBestTapTarget(drag.source);
+      if (target) {
+        executeMove(drag.source, target, drag.startRect);
+      } else {
+        shakeCardById(drag.movingCards[0].id);
+      }
+      return;
+    }
+
+    const x = ev.clientX - drag.offsetX;
+    const y = ev.clientY - drag.offsetY;
+    const dragRect = {
+      left: x,
+      top: y,
+      right: x + layoutMetrics.cardW,
+      bottom: y + layoutMetrics.cardH
+    };
+    const best = findBestDropTarget(dragRect, drag.source, drag.movingCards);
+
+    if (best) {
+      el.dragLayer.innerHTML = '';
+      executeMove(drag.source, best, null);
+    } else {
+      finishSnapBack(drag);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Menu Modal & Inline Reset Confirmation
+  // -------------------------------------------------------------------------
+  function openMenu() {
+    hideResetConfirm();
+    updateSeedAndMenuUI();
+    el.menuModal.hidden = false;
+  }
+
+  function closeMenu() {
+    hideResetConfirm();
+    el.menuModal.hidden = true;
+  }
+
+  function hideResetConfirm() {
+    el.resetConfirm.hidden = true;
+    el.btnResetStats.hidden = false;
+  }
+
+  function bindEvents() {
+    el.stock.addEventListener('click', executeStockClick);
+    el.stock.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter' || ev.key === ' ') {
+        ev.preventDefault();
+        executeStockClick();
+      }
+    });
+
+    el.btnUndo.addEventListener('click', handleUndo);
+    el.btnMenu.addEventListener('click', openMenu);
+    el.btnMenuClose.addEventListener('click', closeMenu);
+    el.btnAutofinish.addEventListener('click', startAutoFinish);
+
+    el.menuModal.addEventListener('click', function (ev) {
+      if (ev.target === el.menuModal) closeMenu();
+    });
+
+    el.btnNewGame.addEventListener('click', startNewRandomGame);
+    el.btnDailyGame.addEventListener('click', startDailyGame);
+    el.btnWinNew.addEventListener('click', startNewRandomGame);
+    el.btnWinMenu.addEventListener('click', function () {
+      el.winModal.hidden = true;
+      openMenu();
+    });
+
+    el.diffButtons.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        const nextDiff = btn.dataset.diff;
+        if (DE.DIFFICULTIES.indexOf(nextDiff) === -1) return;
+        if (store.difficulty === nextDiff) return;
+        store.difficulty = nextDiff;
+        // Invalidate random prefetch buffer when switching difficulty
+        prefetchBuffer = null;
+        saveStore();
+        updateSeedAndMenuUI();
+        schedulePrefetch();
+      });
+    });
+
+    el.btnResetStats.addEventListener('click', function () {
+      el.btnResetStats.hidden = true;
+      el.resetConfirm.hidden = false;
+    });
+    el.btnResetNo.addEventListener('click', hideResetConfirm);
+    el.btnResetYes.addEventListener('click', function () {
+      store.records = defaultRecords();
+      store.dailyDone = {};
+      hideResetConfirm();
+      saveStore();
+      updateSeedAndMenuUI();
+    });
+
+    window.addEventListener('resize', function () {
+      updateLayoutMetrics();
+      if (state) renderBoard();
+    });
+
+    document.addEventListener('visibilitychange', function () {
+      if (document.hidden) saveStore();
+    });
+
+    window.addEventListener('pagehide', function () {
+      saveStore();
+    });
+
+    window.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Escape') {
+        if (!el.menuModal.hidden) closeMenu();
+      } else if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
+        if (!isModalOpen()) {
+          ev.preventDefault();
+          handleUndo();
+        }
+      }
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Service Worker Registration (strictly relative ./ path)
+  // -------------------------------------------------------------------------
+  function registerServiceWorker() {
+    if (!('serviceWorker' in navigator)) return;
+    const proto = window.location.protocol;
+    if (proto !== 'https:' && proto !== 'http:') return;
+
+    navigator.serviceWorker.register('./sw.js', { scope: './' })
+      .then(function () {
+        return navigator.serviceWorker.ready;
+      })
+      .then(function (reg) {
+        if (reg && reg.active) {
+          el.offlineStatus.hidden = false;
+        }
+      })
+      .catch(function () {
+        // Offline registration optional if blocked by browser context
+      });
+  }
+
+  // -------------------------------------------------------------------------
+  // Boot
+  // -------------------------------------------------------------------------
+  function init() {
+    injectSvgDefs();
+    bindEvents();
+    updateLayoutMetrics();
+
+    if (isValidGameSnapshot(store.currentGame)) {
+      state = store.currentGame;
+      if (state.started && !state.won) startTimerIfNeeded();
+      renderBoard();
+      updateSeedAndMenuUI();
+      schedulePrefetch();
+    } else {
+      const initialDeal = DE.generateRandomDeal(store.difficulty, store.recentSeeds);
+      applyDeal(initialDeal);
+    }
+
+    registerServiceWorker();
+  }
+
+  init();
+})();

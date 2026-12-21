@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="sk">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <title>Solitér — Klasický kartový hlavolam</title>
+  <meta name="description" content="Ľahký offline-first Klondike Solitér pre mobil, tablet aj počítač. Štyri úrovne podľa rozloženia kariet, denná výzva a žiadne reklamy.">
+  <meta name="theme-color" content="#3d1c4f">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Solitér">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./dealEngine.js" defer></script>
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <h1 class="sr-only">Solitér</h1>
+
+  <div id="app">
+    <header id="hud" aria-label="Stav hry">
+      <div class="hud-stats">
+        <div class="stat">
+          <span class="stat-label">Body</span>
+          <span id="stat-score" class="stat-value">0</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">Čas</span>
+          <span id="stat-time" class="stat-value">00:00</span>
+        </div>
+        <div class="stat">
+          <span class="stat-label">Ťahy</span>
+          <span id="stat-moves" class="stat-value">0</span>
+        </div>
+      </div>
+
+      <div class="hud-actions">
+        <button id="btn-undo" class="hud-btn" type="button" disabled aria-label="Späť">
+          <svg class="hud-icon" viewBox="0 0 20 20" aria-hidden="true">
+            <path d="M8.5 4.5 3.5 9.5l5 5M4 9.5h7.5a5 5 0 0 1 0 10" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square" stroke-linejoin="miter"/>
+          </svg>
+          <span>Späť</span>
+        </button>
+        <button id="btn-menu" class="hud-btn hud-btn-primary" type="button" aria-label="Menu">
+          <svg class="hud-icon" viewBox="0 0 20 20" aria-hidden="true">
+            <path d="M3 5h14M3 10h14M3 15h14" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"/>
+          </svg>
+          <span>Menu</span>
+        </button>
+      </div>
+    </header>
+
+    <main id="board" aria-label="Hracia plocha">
+      <section class="top-row" aria-label="Balíček a domáce kôpky">
+        <div id="stock-slot" class="slot stock-slot" role="button" tabindex="0" aria-label="Ťahať kartu z balíčka"></div>
+        <div id="waste-slot" class="slot waste-slot" aria-label="Odkladací balíček"></div>
+        <div class="spacer-slot" aria-hidden="true"></div>
+        <div id="foundation-0" class="slot foundation-slot" data-foundation="0" aria-label="Domáca kôpka 1"></div>
+        <div id="foundation-1" class="slot foundation-slot" data-foundation="1" aria-label="Domáca kôpka 2"></div>
+        <div id="foundation-2" class="slot foundation-slot" data-foundation="2" aria-label="Domáca kôpka 3"></div>
+        <div id="foundation-3" class="slot foundation-slot" data-foundation="3" aria-label="Domáca kôpka 4"></div>
+      </section>
+
+      <section class="tableau-row" aria-label="Hracie stĺpce">
+        <div id="tableau-0" class="tableau-col" data-col="0"></div>
+        <div id="tableau-1" class="tableau-col" data-col="1"></div>
+        <div id="tableau-2" class="tableau-col" data-col="2"></div>
+        <div id="tableau-3" class="tableau-col" data-col="3"></div>
+        <div id="tableau-4" class="tableau-col" data-col="4"></div>
+        <div id="tableau-5" class="tableau-col" data-col="5"></div>
+        <div id="tableau-6" class="tableau-col" data-col="6"></div>
+      </section>
+    </main>
+
+    <button id="btn-autofinish" class="autofinish-btn" type="button" hidden>
+      Dokončiť
+    </button>
+  </div>
+
+  <div id="drag-layer" aria-hidden="true"></div>
+
+  <!-- Menu Overlay -->
+  <div id="menu-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="menu-title" hidden>
+    <div class="modal-card">
+      <div class="modal-head">
+        <div>
+          <h2 id="menu-title" class="modal-title">Solitér</h2>
+          <p id="seed-badge" class="seed-badge">#000000</p>
+        </div>
+        <button id="btn-menu-close" class="icon-close-btn" type="button" aria-label="Zavrieť menu">
+          <svg viewBox="0 0 20 20" aria-hidden="true">
+            <path d="M5 5l10 10M15 5L5 15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="square"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="modal-primary-actions">
+        <button id="btn-new-game" class="action-btn action-btn-gold" type="button">
+          Nová hra
+        </button>
+        <button id="btn-daily-game" class="action-btn action-btn-outline" type="button">
+          <span class="daily-label">Denná výzva</span>
+          <span id="daily-done-badge" class="done-badge" hidden>Splnené</span>
+        </button>
+      </div>
+
+      <div class="modal-section">
+        <div class="section-head">
+          <span class="section-label">Náročnosť</span>
+          <span class="section-hint">Rozloženie kariet · ťahanie po 1</span>
+        </div>
+        <div id="difficulty-group" class="difficulty-grid" role="group" aria-label="Výber náročnosti">
+          <button class="diff-btn" type="button" data-diff="easy">Ľahká</button>
+          <button class="diff-btn" type="button" data-diff="medium">Stredná</button>
+          <button class="diff-btn" type="button" data-diff="hard">Ťažká</button>
+          <button class="diff-btn" type="button" data-diff="expert">Expert</button>
+        </div>
+      </div>
+
+      <div class="modal-section">
+        <div class="section-head">
+          <span class="section-label">Najlepšie výsledky</span>
+          <span id="records-diff-label" class="section-hint">Stredná</span>
+        </div>
+        <div class="records-grid">
+          <div class="record-cell">
+            <span class="record-label">Najvyššie skóre</span>
+            <span id="rec-score" class="record-value">—</span>
+          </div>
+          <div class="record-cell">
+            <span class="record-label">Najlepší čas</span>
+            <span id="rec-time" class="record-value">—</span>
+          </div>
+          <div class="record-cell">
+            <span class="record-label">Najmenej ťahov</span>
+            <span id="rec-moves" class="record-value">—</span>
+          </div>
+          <div class="record-cell">
+            <span class="record-label">Výhry</span>
+            <span id="rec-wins" class="record-value">0</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="install-tip">
+        <p><strong>iPhone (Safari):</strong> Zdieľať → Pridať na plochu</p>
+        <p><strong>Android (Chrome):</strong> Menu → Pridať na plochu</p>
+      </div>
+
+      <div class="modal-foot">
+        <span id="offline-status" class="offline-status" hidden>Pripravené na offline režim</span>
+        <div class="reset-area">
+          <button id="btn-reset-stats" class="text-btn" type="button">Resetovať výsledky</button>
+          <div id="reset-confirm" class="reset-confirm" hidden>
+            <span>Vymazať?</span>
+            <button id="btn-reset-yes" class="confirm-btn confirm-danger" type="button">Vymazať</button>
+            <button id="btn-reset-no" class="confirm-btn" type="button">Zrušiť</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Win Overlay -->
+  <div id="win-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="win-title" hidden>
+    <div class="modal-card win-card">
+      <div class="win-emblem" aria-hidden="true">
+        <svg viewBox="0 0 40 40">
+          <polygon points="20,3 37,20 20,37 3,20" fill="none" stroke="#F7D37B" stroke-width="2"/>
+          <polygon points="20,9 31,20 20,31 9,20" fill="#cf386d"/>
+        </svg>
+      </div>
+      <h2 id="win-title" class="win-title">Výhra!</h2>
+      <p id="win-subtitle" class="win-subtitle">Výborná práca.</p>
+
+      <div class="win-stats">
+        <div class="win-stat">
+          <span class="win-stat-label">Body</span>
+          <span id="win-score" class="win-stat-value">0</span>
+          <span id="win-rec-score" class="new-rec-tag" hidden>Nový rekord</span>
+        </div>
+        <div class="win-stat">
+          <span class="win-stat-label">Čas</span>
+          <span id="win-time" class="win-stat-value">00:00</span>
+          <span id="win-rec-time" class="new-rec-tag" hidden>Nový rekord</span>
+        </div>
+        <div class="win-stat">
+          <span class="win-stat-label">Ťahy</span>
+          <span id="win-moves" class="win-stat-value">0</span>
+          <span id="win-rec-moves" class="new-rec-tag" hidden>Nový rekord</span>
+        </div>
+      </div>
+
+      <div class="modal-primary-actions">
+        <button id="btn-win-new" class="action-btn action-btn-gold" type="button">Nová hra</button>
+        <button id="btn-win-menu" class="action-btn action-btn-outline" type="button">Menu</button>
+      </div>
+    </div>
+  </div>
+</body>
+</html>
